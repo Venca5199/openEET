@@ -1,0 +1,43 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: shellcheck tools/rpi/openeet-rpi.sh
+      - name: Independent C14N + XSD check
+        run: |
+          pip install lxml
+          printf 'environment="playground"\neic_popl="CZ00000019"\nid_jednotky=11\nid_pokl="CI"\ncertificate="tests/fixtures/playground-CZ00000019.p12"\ncertificate_password="aaaa1111"\nspool_dir="/tmp/ci-spool"\n' > /tmp/ci.toml
+          cp tests/fixtures/playground-CZ00000019.p12 /tmp/ 2>/dev/null || true
+          sed -i 's#certificate="tests#certificate="'"$PWD"'/tests#' /tmp/ci.toml
+          cargo run -q -- -c /tmp/ci.toml sign 123.40 > /tmp/req.xml
+          python3 tools/check_c14n.py docs/eet2-spec/EETXMLSchema.xsd /tmp/req.xml docs/eet2-spec/CZ00000019.eet.v4.req.xml | tee /tmp/check.txt
+          ! grep -q "False" <(grep -v "signedinfo" /tmp/check.txt)
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      # Line coverage per file in the job summary. The floor only catches a big
+      # drop (e.g. a test file silently not running); it is not a target.
+      - name: Coverage
+        run: |
+          cargo llvm-cov --summary-only --fail-under-lines 85 | tee /tmp/cov.txt
+          {
+            echo '### Test coverage (lines)'
+            echo '```'
+            grep -E '^(Filename|[a-z_]+\.rs|TOTAL)' /tmp/cov.txt | awk '{printf "%-14s %s\n", $1, $10}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

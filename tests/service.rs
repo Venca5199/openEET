@@ -1,0 +1,359 @@
+//! Service behaviour with a scripted transport (no network).
+
+use std::sync::{Arc, Mutex};
+
+use chrono::NaiveDateTime;
+
+use openeet::cert::CashierCert;
+use openeet::client::{PostResult, Transport};
+use openeet::model::{RegisterIdentity, RegisterSale};
+use openeet::spool::{Spool, State};
+use openeet::service::{EetService, Outcome};
+
+fn test_cert() -> CashierCert {
+    let der = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/playground-CZ00000019.p12"
+    ))
+    .unwrap();
+    CashierCert::from_p12_der(&der, "aaaa1111").unwrap()
+}
+
+#[derive(Clone, Default)]
+struct Script {
+    replies: Arc<Mutex<Vec<PostResult>>>,
+    sent: Arc<Mutex<Vec<String>>>,
+}
+
+impl Transport for Script {
+    fn post(&self, xml: &str) -> PostResult {
+        self.sent.lock().unwrap().push(xml.to_string());
+        self.replies.lock().unwrap().remove(0)
+    }
+}
+
+fn ok_reply(pok: &str) -> PostResult {
+    PostResult::Body(format!(
+        r#"<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><Odpoved xmlns="http://fs.gov.cz/eet/schema/v4"><Hlavicka dat_prij="2026-12-05T10:00:01+01:00"/><Potvrzeni pok="{pok}" test="true"/></Odpoved></S:Body></S:Envelope>"#
+    ))
+}
+
+fn err_reply(code: i32) -> PostResult {
+    PostResult::Body(format!(
+        r#"<Odpoved xmlns="http://fs.gov.cz/eet/schema/v4"><Hlavicka/><Chyba kod="{code}">x</Chyba></Odpoved>"#
+    ))
+}
+
+fn service(script: &Script) -> EetService {
+    let identity = RegisterIdentity {
+        eic_popl: "CZ00000019".into(),
+        id_jednotky: 11,
+        id_pokl: "QMP2000".into(),
+        eic_poverujiciho: None,
+        povereni_vice_popl: false,
+    };
+    EetService::new(identity, test_cert(), Box::new(script.clone()), Spool::in_memory())
+        .unwrap()
+}
+
+fn sale(n: &str, amount: &str) -> RegisterSale {
+    RegisterSale {
+        porad_cis: n.into(),
+        dat_trzby: NaiveDateTime::parse_from_str("2026-12-05 10:00:00", "%Y-%m-%d %H:%M:%S").unwrap(),
+        celk_trzba: amount.parse().unwrap(),
+        id_pokl: None,
+        urceno_cerp_zuct: None,
+        cerp_zuct: None,
+    }
+}
+
+const POK: &str = "0a1b2c3d-1111-4222-8333-444455556666-ff";
+
+#[test]
+fn confirmed_first_time() {
+    let s = Script::default();
+    s.replies.lock().unwrap().push(ok_reply(POK));
+    let svc = service(&s);
+    let o = svc.record(&sale("1", "81.60"));
+    assert!(matches!(o, Outcome::Confirmed { ref pok, test: true, .. } if pok == POK));
+    let sent = s.sent.lock().unwrap();
+    assert!(sent[0].contains("prvni_zaslani=\"true\""));
+    assert!(sent[0].contains("celk_trzba=\"81.60\""));
+    assert!(sent[0].contains("dat_trzby=\"2026-12-05T10:00:00+01:00\""));
+    // Confirmed on the first try: nothing stored.
+    assert_eq!(svc.with_spool(|s| s.count(State::Pending)), 0);
+}
+
+#[test]
+fn offline_then_resend_with_new_uuid() {
+    let s = Script::default();
+    s.replies.lock().unwrap().extend([
+        PostResult::NoAnswer("timeout".into()),
+        err_reply(-1),
+        ok_reply(POK),
+    ]);
+    let svc = service(&s);
+    assert!(matches!(svc.record(&sale("2", "-121")), Outcome::Queued { .. }));
+    assert_eq!(svc.retry_pending().unwrap(), (0, 1, 0));
+    assert_eq!(svc.retry_pending().unwrap(), (1, 0, 0));
+
+    let sent = s.sent.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    assert!(sent[0].contains("prvni_zaslani=\"true\""));
+    assert!(sent[1].contains("prvni_zaslani=\"false\""));
+    assert!(sent[2].contains("prvni_zaslani=\"false\""));
+    let uuid = |x: &str| x.split("uuid_zpravy=\"").nth(1).unwrap()[..36].to_string();
+    assert_ne!(uuid(&sent[0]), uuid(&sent[1]));
+    assert_ne!(uuid(&sent[1]), uuid(&sent[2]));
+    assert!(sent[2].contains("celk_trzba=\"-121.00\""));
+}
+
+#[test]
+fn rejected_is_not_resent() {
+    let s = Script::default();
+    s.replies.lock().unwrap().push(err_reply(4));
+    let svc = service(&s);
+    assert!(matches!(svc.record(&sale("3", "10")), Outcome::Rejected { code: 4, .. }));
+    assert_eq!(svc.retry_pending().unwrap(), (0, 0, 0));
+    assert_eq!(s.sent.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn register_retry_of_rejected_sale_is_sent_again() {
+    let s = Script::default();
+    s.replies.lock().unwrap().extend([err_reply(4), ok_reply(POK)]);
+    let svc = service(&s);
+    assert!(matches!(svc.record(&sale("6", "10")), Outcome::Rejected { code: 4, .. }));
+    // The cashier fixed the cause and tenders the same receipt again.
+    assert!(matches!(svc.record(&sale("6", "10")), Outcome::Confirmed { .. }));
+    assert_eq!(s.sent.lock().unwrap().len(), 2);
+    assert_eq!(svc.with_spool(|s| s.count(State::Rejected)), 0);
+}
+
+#[test]
+fn repeated_sale_is_not_sent_twice() {
+    let s = Script::default();
+    s.replies.lock().unwrap().push(ok_reply(POK));
+    let svc = service(&s);
+    svc.record(&sale("4", "10"));
+    let again = svc.record(&sale("4", "10"));
+    assert!(matches!(again, Outcome::Confirmed { ref pok, .. } if pok == POK));
+    assert_eq!(s.sent.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn invalid_register_data_is_refused() {
+    let s = Script::default();
+    let svc = service(&s);
+    assert!(matches!(svc.record(&sale("č-5", "10")), Outcome::Invalid { .. }));
+    assert!(s.sent.lock().unwrap().is_empty());
+}
+
+fn service_on_disk(script: &Script, dir: &std::path::Path) -> EetService {
+    let identity = RegisterIdentity {
+        eic_popl: "CZ00000019".into(),
+        id_jednotky: 11,
+        id_pokl: "QMP2000".into(),
+        eic_poverujiciho: None,
+        povereni_vice_popl: false,
+    };
+    EetService::new(identity, test_cert(), Box::new(script.clone()), Spool::open(dir)).unwrap()
+}
+
+fn json_files(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|f| f.path().extension().and_then(|e| e.to_str()) == Some("json"))
+        .count()
+}
+
+#[test]
+fn disk_written_only_for_unconfirmed_sales() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Script::default();
+    s.replies.lock().unwrap().extend([
+        ok_reply(POK),                           // sale 1 confirmed at once
+        PostResult::NoAnswer("offline".into()),  // sale 2 offline
+    ]);
+    let svc = service_on_disk(&s, dir.path());
+    assert!(matches!(svc.record(&sale("1", "10")), Outcome::Confirmed { .. }));
+    assert_eq!(json_files(dir.path()), 0, "confirmed sale must not be written");
+    assert!(matches!(svc.record(&sale("2", "20")), Outcome::Queued { .. }));
+    assert_eq!(json_files(dir.path()), 1);
+    drop(svc);
+
+    // Power cut: a new process finds the unsent sale and delivers it.
+    s.replies.lock().unwrap().push(ok_reply(POK));
+    let svc = service_on_disk(&s, dir.path());
+    assert_eq!(svc.retry_pending().unwrap(), (1, 0, 0));
+    assert_eq!(json_files(dir.path()), 0, "confirmed sale must be deleted");
+    let sent = s.sent.lock().unwrap();
+    assert!(sent[2].contains("prvni_zaslani=\"false\""));
+    assert!(sent[2].contains("porad_cis=\"2\""));
+}
+
+#[test]
+fn offline_warning_after_limit() {
+    let s = Script::default();
+    s.replies.lock().unwrap().push(PostResult::NoAnswer("timeout".into()));
+    let svc = service(&s);
+    assert!(svc.offline_warning(chrono::Duration::minutes(60)).is_none());
+    // The test sale is from 2026-12-05, so it is long past the limit.
+    assert!(matches!(svc.record(&sale("7", "10")), Outcome::Queued { .. }));
+    let w = svc.offline_warning(chrono::Duration::minutes(60)).unwrap();
+    assert!(w.starts_with("EET OFFLINE: 1 neodeslanych"), "{w}");
+    assert!(svc.offline_warning(chrono::Duration::days(3650)).is_none());
+}
+
+#[test]
+fn sale_is_saved_before_sending_and_sold_with_warning_without_storage() {
+    // Written before the send (a crash during sending leaves it in the spool),
+    // deleted after the POK.
+    struct Spy(std::path::PathBuf, Arc<Mutex<Vec<usize>>>);
+    impl Transport for Spy {
+        fn post(&self, _xml: &str) -> PostResult {
+            self.1.lock().unwrap().push(json_files(&self.0));
+            ok_reply(POK)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let identity = RegisterIdentity {
+        eic_popl: "CZ00000019".into(),
+        id_jednotky: 11,
+        id_pokl: "QMP2000".into(),
+        eic_poverujiciho: None,
+        povereni_vice_popl: false,
+    };
+    let spy = Spy(dir.path().to_path_buf(), seen.clone());
+    let svc = EetService::new(identity, test_cert(), Box::new(spy), Spool::open(dir.path())).unwrap();
+    assert!(matches!(svc.record(&sale("8", "10")), Outcome::Confirmed { .. }));
+    assert_eq!(*seen.lock().unwrap(), vec![1]);
+    assert_eq!(json_files(dir.path()), 0);
+
+    // Spool directory unusable: the sale still goes out,
+    // the cashier gets the storage warning, and an unsent one stays in memory.
+    let file = dir.path().join("not-a-dir");
+    std::fs::write(&file, b"x").unwrap();
+    let s2 = Script::default();
+    s2.replies.lock().unwrap().extend([ok_reply(POK), PostResult::NoAnswer("down".into()), ok_reply(POK)]);
+    let svc2 = service_on_disk(&s2, &file);
+    assert!(matches!(svc2.record(&sale("9", "10")), Outcome::Confirmed { .. }));
+    assert!(svc2.register_warning(None).unwrap().contains("chyba ulozeni dat"));
+    assert!(matches!(svc2.record(&sale("10", "10")), Outcome::Queued { .. }));
+    assert_eq!(svc2.retry_pending().unwrap(), (1, 0, 0));
+}
+
+#[test]
+fn one_stuck_sale_does_not_hold_back_the_others() {
+    let s = Script::default();
+    // Three sales go offline; on resend the oldest keeps failing (-1) but the
+    // two after it get through.
+    s.replies.lock().unwrap().extend([
+        PostResult::NoAnswer("down".into()),
+        PostResult::NoAnswer("down".into()),
+        PostResult::NoAnswer("down".into()),
+        err_reply(-1),
+        ok_reply(POK),
+        ok_reply(POK),
+    ]);
+    let svc = service(&s);
+    let mut a = sale("10", "1");
+    a.dat_trzby = NaiveDateTime::parse_from_str("2026-12-05 09:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+    for x in [sale("11", "2"), a, sale("12", "3")] {
+        assert!(matches!(svc.record(&x), Outcome::Queued { .. }));
+    }
+    assert_eq!(svc.retry_pending().unwrap(), (2, 1, 0));
+    // Oldest first.
+    assert!(s.sent.lock().unwrap()[3].contains("porad_cis=\"10\""));
+}
+
+#[test]
+fn network_down_stops_the_round_after_three() {
+    let s = Script::default();
+    s.replies.lock().unwrap().extend((0..8).map(|_| PostResult::NoAnswer("down".into())));
+    let svc = service(&s);
+    for n in 20..25 {
+        assert!(matches!(svc.record(&sale(&n.to_string(), "1")), Outcome::Queued { .. }));
+    }
+    assert_eq!(svc.retry_pending().unwrap(), (0, 5, 0));
+    assert_eq!(s.sent.lock().unwrap().len(), 5 + 3);
+}
+
+#[test]
+fn corrupt_spool_file_warns_the_cashier() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("x.json"), b"garbage").unwrap();
+    let svc = service_on_disk(&Script::default(), dir.path());
+    let w = svc.register_warning(None).unwrap();
+    assert!(w.contains("1 poskozenych"), "{w}");
+}
+
+#[test]
+fn spool_in_ram_sells_with_a_warning() {
+    let shm = std::path::Path::new("/dev/shm");
+    if !shm.is_dir() {
+        return;
+    }
+    let dir = tempfile::tempdir_in(shm).unwrap();
+    let s = Script::default();
+    s.replies.lock().unwrap().push(ok_reply(POK));
+    let svc = service_on_disk(&s, dir.path());
+    assert!(matches!(svc.record(&sale("1", "10")), Outcome::Confirmed { .. }));
+    let w = svc.register_warning(None).unwrap();
+    assert!(w.contains("chyba ulozeni dat"), "{w}");
+}
+
+/// The background resend and the register can hit the same sale at the same
+/// moment (register retry while the resend thread is sending it). Only one
+/// message may go out; the other side gets "offline" and the register retry
+/// after that gets the POK without a second send.
+#[test]
+fn same_sale_is_never_sent_twice_at_once() {
+    use std::sync::mpsc;
+
+    struct Slow {
+        entered: Mutex<mpsc::Sender<()>>,
+        release: Mutex<mpsc::Receiver<()>>,
+        posts: Arc<Mutex<usize>>,
+    }
+    impl Transport for Slow {
+        fn post(&self, _xml: &str) -> PostResult {
+            *self.posts.lock().unwrap() += 1;
+            self.entered.lock().unwrap().send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            ok_reply(POK)
+        }
+    }
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let posts = Arc::new(Mutex::new(0));
+    let identity = RegisterIdentity {
+        eic_popl: "CZ00000019".into(),
+        id_jednotky: 11,
+        id_pokl: "QMP2000".into(),
+        eic_poverujiciho: None,
+        povereni_vice_popl: false,
+    };
+    let slow = Slow { entered: Mutex::new(entered_tx), release: Mutex::new(release_rx), posts: posts.clone() };
+    let svc = Arc::new(EetService::new(identity, test_cert(), Box::new(slow), Spool::in_memory()).unwrap());
+
+    let first = {
+        let svc = svc.clone();
+        std::thread::spawn(move || svc.record(&sale("77", "10")))
+    };
+    entered_rx.recv().unwrap(); // first send is on the wire now
+
+    // Register retry of the same receipt and a resend round, both while it is in flight.
+    assert!(matches!(svc.record(&sale("77", "10")), Outcome::Queued { .. }));
+    assert_eq!(svc.retry_pending().unwrap(), (0, 1, 0));
+    assert_eq!(*posts.lock().unwrap(), 1, "second message sent while the first was in flight");
+
+    release_tx.send(()).unwrap();
+    assert!(matches!(first.join().unwrap(), Outcome::Confirmed { .. }));
+    // Afterwards: the retry gets the POK, nothing sent, nothing left to resend.
+    assert!(matches!(svc.record(&sale("77", "10")), Outcome::Confirmed { ref pok, .. } if pok == POK));
+    assert_eq!(svc.retry_pending().unwrap(), (0, 0, 0));
+    assert_eq!(*posts.lock().unwrap(), 1);
+}

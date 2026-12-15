@@ -1,0 +1,432 @@
+//! Records sales: sign, send, interpret the answer, resend later.
+//!
+//! Nothing is written to disk for a sale that is confirmed on the first try.
+//! Only unconfirmed sales go to the [`Spool`] (see there for why).
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::Mutex;
+
+use chrono::{DateTime, Utc};
+
+use crate::cert::CashierCert;
+use crate::client::{PostResult, Transport};
+use crate::error::Result;
+use crate::message::{Header, build_signed_request, new_header};
+use crate::model::{RegisterIdentity, RegisterSale, SaleData};
+use crate::response::{Reply, Warning, error_code_meaning, parse_reply};
+use crate::spool::{Entry, Spool, State, sale_key};
+
+/// Hours within which an unconfirmed sale must be delivered (§ 20 ZoET).
+pub const RESEND_LIMIT_HOURS: i64 = 48;
+
+/// How many recently confirmed sales are remembered (in memory only) so that
+/// a register repeating a sale gets the same POK without a second message.
+const RECENT_CONFIRMED: usize = 1000;
+
+/// Result of recording one sale, reported back to the cash register.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Recorded by the tax administration. `test` = Playground, POK not valid.
+    Confirmed { pok: String, test: bool, warnings: Vec<Warning> },
+    /// Not confirmed yet; kept in the spool and resent automatically.
+    Queued { reason: String },
+    /// Rejected by the server; needs attention (certificate, data, config).
+    Rejected { code: i32, text: String },
+    /// Verification mode only: the server found the message valid (code 0).
+    Verified { warnings: Vec<Warning> },
+    /// The register sent data that cannot be put into an EET message.
+    Invalid { text: String },
+}
+
+/// Result of one send attempt.
+enum Attempt {
+    Confirmed { pok: String, test: bool, warnings: Vec<Warning> },
+    Retry { code: Option<i32>, reason: String },
+    Reject { code: i32, text: String },
+}
+
+pub struct EetService {
+    identity: RegisterIdentity,
+    cert: CashierCert,
+    transport: Box<dyn Transport>,
+    spool: Mutex<Spool>,
+    in_flight: Mutex<HashSet<String>>,
+    recent: Mutex<VecDeque<(String, String, bool)>>,
+}
+
+impl EetService {
+    pub fn new(
+        identity: RegisterIdentity,
+        cert: CashierCert,
+        transport: Box<dyn Transport>,
+        spool: Spool,
+    ) -> Result<Self> {
+        if let Some(cn) = cert.eic()
+            && cn != identity.eic_popl
+        {
+            log::warn!(
+                "certificate is for {cn} but eic_popl is {}; the server will warn (code 1)",
+                identity.eic_popl
+            );
+        }
+        Ok(EetService {
+            identity,
+            cert,
+            transport,
+            spool: Mutex::new(spool),
+            in_flight: Mutex::new(HashSet::new()),
+            recent: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    pub fn identity(&self) -> &RegisterIdentity {
+        &self.identity
+    }
+
+    pub fn cert(&self) -> &CashierCert {
+        &self.cert
+    }
+
+    pub fn with_spool<T>(&self, f: impl FnOnce(&mut Spool) -> T) -> T {
+        let mut s = self.spool.lock().expect("spool lock poisoned");
+        f(&mut s)
+    }
+
+    /// Records a sale coming from the register.
+    pub fn record(&self, sale: &RegisterSale) -> Outcome {
+        let data = match SaleData::new(&self.identity, sale) {
+            Ok(d) => d,
+            Err(e) => return Outcome::Invalid { text: e.to_string() },
+        };
+        let key = sale_key(&data);
+
+        // The register repeated a sale we already handled.
+        if let Some((_, pok, test)) = self.recent.lock().unwrap().iter().find(|(k, _, _)| *k == key) {
+            return Outcome::Confirmed { pok: pok.clone(), test: *test, warnings: vec![] };
+        }
+        let known = self.with_spool(|s| s.get(&key).cloned());
+        // Known and not confirmed yet (pending, or rejected earlier): send it
+        // again now. A rejected sale blocks the register (status 997), the
+        // cashier retries it after fixing the cause, so it must really be resent.
+        if known.is_some() {
+            return self.send_pending(&key);
+        }
+
+        if !self.in_flight.lock().unwrap().insert(key.clone()) {
+            return Outcome::Queued { reason: "already being sent".into() };
+        }
+        // Saved before the first send, so a power cut during sending cannot lose
+        // it; deleted again once the POK arrives. attempts = 1 because the
+        // message may reach EET even if we never see the answer: a leftover is
+        // then resent with prvni_zaslani=false.
+        let pre = Entry {
+            data: data.clone(),
+            state: State::Pending,
+            attempts: 1,
+            last_error_code: None,
+            last_error: Some("sending".into()),
+        };
+        if let Err(e) = self.with_spool(|s| s.put(pre)) {
+            // Selling goes on (kept in memory); the cashier gets a warning.
+            log::error!("sale {}: cannot save it before sending, kept in memory only: {e}", data.porad_cis);
+        }
+        let attempt = self.attempt(&data, true, 1);
+        let outcome = self.settle(&key, data, 1, attempt);
+        self.in_flight.lock().unwrap().remove(&key);
+        outcome
+    }
+
+    /// Resends one sale from the spool.
+    pub fn send_pending(&self, key: &str) -> Outcome {
+        if !self.in_flight.lock().unwrap().insert(key.to_string()) {
+            return Outcome::Queued { reason: "already being sent".into() };
+        }
+        let outcome = match self.with_spool(|s| s.get(key).cloned()) {
+            None => Outcome::Invalid { text: format!("sale {key} is not in the spool") },
+            Some(e) => {
+                if let Some(h) = overdue_hours(&e.data.dat_trzby) {
+                    log::error!(
+                        "sale {} is {h} h old and still unconfirmed; the legal limit is {RESEND_LIMIT_HOURS} h",
+                        e.data.porad_cis
+                    );
+                }
+                let attempt = self.attempt(&e.data, e.attempts == 0, e.attempts + 1);
+                self.settle(key, e.data, e.attempts + 1, attempt)
+            }
+        };
+        self.in_flight.lock().unwrap().remove(key);
+        outcome
+    }
+
+    /// Applies an attempt's result to the spool and turns it into an Outcome.
+    fn settle(&self, key: &str, data: SaleData, attempts: u32, attempt: Attempt) -> Outcome {
+        let store = |state, code: Option<i32>, text: &str| -> Option<Outcome> {
+            let entry = Entry {
+                data: data.clone(),
+                state,
+                attempts,
+                last_error_code: code,
+                last_error: Some(text.to_string()),
+            };
+            match self.with_spool(|s| s.put(entry)) {
+                Ok(()) => None,
+                Err(e) => {
+                    log::error!("cannot save unsent sale {} (kept in memory only): {e}", data.porad_cis);
+                    None
+                }
+            }
+        };
+        match attempt {
+            Attempt::Confirmed { pok, test, warnings } => {
+                if let Err(e) = self.with_spool(|s| s.remove(key)) {
+                    log::error!("cannot delete confirmed sale {}: {e}", data.porad_cis);
+                }
+                let mut r = self.recent.lock().unwrap();
+                r.push_back((key.to_string(), pok.clone(), test));
+                if r.len() > RECENT_CONFIRMED {
+                    r.pop_front();
+                }
+                log::info!("sale {}: confirmed, POK {pok}", data.porad_cis);
+                Outcome::Confirmed { pok, test, warnings }
+            }
+            Attempt::Retry { code, reason } => {
+                log::warn!("sale {}: not confirmed ({reason}), will resend", data.porad_cis);
+                store(State::Pending, code, &reason).unwrap_or(Outcome::Queued { reason })
+            }
+            Attempt::Reject { code, text } => {
+                log::error!("sale {}: rejected with error {code}: {text}", data.porad_cis);
+                store(State::Rejected, Some(code), &text).unwrap_or(Outcome::Rejected { code, text })
+            }
+        }
+    }
+
+    /// One signed send. Never touches the spool.
+    fn attempt(&self, data: &SaleData, first: bool, number: u32) -> Attempt {
+        let header = new_header(first, false);
+        let mode = if first { "first send" } else { "resend" };
+        log::info!("{}", describe_send(mode, number, &header, data));
+        let req = match build_signed_request(&self.cert, &header, data) {
+            Ok(r) => r,
+            Err(e) => return Attempt::Retry { code: None, reason: format!("signing failed: {e}") },
+        };
+        let body = match self.transport.post(&req.xml) {
+            PostResult::NoAnswer(why) => return Attempt::Retry { code: None, reason: why },
+            PostResult::Body(b) => b,
+        };
+        match parse_reply(&body) {
+            Err(e) => Attempt::Retry { code: None, reason: e.to_string() },
+            Ok(Reply::Confirmed { pok, test, warnings, uuid_zpravy, .. }) => {
+                if let Some(u) = &uuid_zpravy
+                    && !u.eq_ignore_ascii_case(&req.uuid_zpravy)
+                {
+                    return Attempt::Retry {
+                        code: None,
+                        reason: format!("answer is for message {u}, sent {}", req.uuid_zpravy),
+                    };
+                }
+                for w in &warnings {
+                    log::warn!("sale {}: warning {}: {}", data.porad_cis, w.code, w.text);
+                }
+                Attempt::Confirmed { pok, test, warnings }
+            }
+            Ok(Reply::Error { code, text, .. }) => {
+                let text = if text.is_empty() { error_code_meaning(code).to_string() } else { text };
+                if is_retryable(code) {
+                    Attempt::Retry { code: Some(code), reason: format!("{code}: {text}") }
+                } else {
+                    Attempt::Reject { code, text }
+                }
+            }
+            Ok(Reply::Fault { text, server: true }) => {
+                Attempt::Retry { code: None, reason: format!("SOAP fault (server): {text}") }
+            }
+            Ok(Reply::Fault { text, server: false }) => Attempt::Reject { code: SOAP_FAULT, text },
+        }
+    }
+
+    /// Sends a sale in verification mode (`overeni=true`). Nothing is stored
+    /// here or at the tax administration; use it to check setup and certificate.
+    pub fn verify(&self, sale: &RegisterSale) -> Result<Outcome> {
+        let data = match SaleData::new(&self.identity, sale) {
+            Ok(d) => d,
+            Err(e) => return Ok(Outcome::Invalid { text: e.to_string() }),
+        };
+        let header = new_header(true, true);
+        log::info!("{}", describe_send("check", 1, &header, &data));
+        let req = build_signed_request(&self.cert, &header, &data)?;
+        Ok(match self.transport.post(&req.xml) {
+            PostResult::NoAnswer(why) => Outcome::Queued { reason: why },
+            PostResult::Body(b) => match parse_reply(&b)? {
+                Reply::Error { code: 0, warnings, .. } => Outcome::Verified { warnings },
+                Reply::Error { code, text, .. } => Outcome::Rejected { code, text },
+                Reply::Fault { text, server: true } => Outcome::Queued { reason: text },
+                Reply::Fault { text, server: false } => Outcome::Rejected { code: SOAP_FAULT, text },
+                Reply::Confirmed { pok, test, warnings, .. } => {
+                    Outcome::Confirmed { pok, test, warnings }
+                }
+            },
+        })
+    }
+
+    /// Unconfirmed (pending) sales: how many, and how old the oldest one is.
+    pub fn unsent_summary(&self) -> Option<(usize, chrono::Duration)> {
+        self.with_spool(|s| {
+            let times: Vec<_> = s
+                .entries()
+                .filter(|(_, e)| e.state == State::Pending)
+                .filter_map(|(_, e)| DateTime::parse_from_rfc3339(&e.data.dat_trzby).ok())
+                .collect();
+            let oldest = times.iter().min()?;
+            Some((times.len(), Utc::now() - oldest.with_timezone(&Utc)))
+        })
+    }
+
+    /// Non-blocking warning for the register's display on each payment:
+    /// unsent sales not safe on disk (partition missing, read-only, full,
+    /// damaged) or unreadable sale files
+    /// (always), or the offline warning when `offline`
+    /// is set and sales have waited longer than that.
+    pub fn register_warning(&self, offline: Option<chrono::Duration>) -> Option<String> {
+        let (storage, corrupt) = self.with_spool(|s| (s.storage_problem(), s.corrupt()));
+        if storage.is_some() {
+            return Some("EET: chyba ulozeni dat na RPi (datovy oddil). Zavolejte servis.".into());
+        }
+        if corrupt > 0 {
+            return Some(format!("EET: {corrupt} poskozenych zaznamu trzeb na RPi. Zavolejte servis."));
+        }
+        self.offline_warning(offline?)
+    }
+
+    /// Text for the cashier when sales have been waiting longer than `limit`.
+    pub fn offline_warning(&self, limit: chrono::Duration) -> Option<String> {
+        let (n, age) = self.unsent_summary()?;
+        if age < limit {
+            return None;
+        }
+        let age = if age.num_hours() >= 1 {
+            format!("{} h", age.num_hours())
+        } else {
+            format!("{} min", age.num_minutes())
+        };
+        Some(format!("EET OFFLINE: {n} neodeslanych, nejstarsi {age}. Zkontrolujte internet."))
+    }
+
+    /// Resends every pending sale once. Returns (confirmed, still pending, rejected).
+    pub fn retry_pending(&self) -> Result<(usize, usize, usize)> {
+        let keys = self.with_spool(|s| s.pending_keys());
+        let (mut ok, mut wait, mut bad) = (0, 0, 0);
+        let total = keys.len();
+        // One sale that keeps failing must not hold back all the others, so a
+        // failure only ends the round after a few in a row (= server or
+        // network down; don't hammer it).
+        let mut failed_in_row = 0;
+        for (i, key) in keys.iter().enumerate() {
+            match self.send_pending(key) {
+                Outcome::Confirmed { .. } => {
+                    ok += 1;
+                    failed_in_row = 0;
+                }
+                Outcome::Rejected { .. } | Outcome::Invalid { .. } => bad += 1,
+                _ => {
+                    wait += 1;
+                    failed_in_row += 1;
+                    if failed_in_row >= RETRY_STOP_AFTER {
+                        wait += total - i - 1;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok((ok, wait, bad))
+    }
+}
+
+/// One readable line with what goes to EET: the send mode and the filled
+/// data fields (not the signed XML; `RUST_LOG=openeet=trace` shows that).
+/// Optional fields appear only when set.
+pub fn describe_send(mode: &str, attempt: u32, h: &Header, d: &SaleData) -> String {
+    let mut s = format!(
+        "EET send [{mode}, attempt {attempt}] prvni_zaslani={} overeni={} uuid_zpravy={} dat_odesl={} | \
+         eic_popl={} id_jednotky={} id_pokl={} porad_cis={} dat_trzby={} celk_trzba={}",
+        h.prvni_zaslani,
+        h.overeni,
+        h.uuid_zpravy,
+        h.dat_odesl,
+        d.eic_popl,
+        d.id_jednotky,
+        d.id_pokl,
+        d.porad_cis,
+        d.dat_trzby,
+        d.celk_trzba,
+    );
+    if let Some(e) = &d.eic_poverujiciho {
+        s += &format!(" eic_poverujiciho={e}");
+    }
+    if d.povereni_vice_popl {
+        s += " povereni_vice_popl=true";
+    }
+    if let Some(a) = d.urceno_cerp_zuct {
+        s += &format!(" urceno_cerp_zuct={a}");
+    }
+    if let Some(a) = d.cerp_zuct {
+        s += &format!(" cerp_zuct={a}");
+    }
+    s
+}
+
+/// Failed resends in a row that end a resend round.
+const RETRY_STOP_AFTER: usize = 3;
+
+/// Code used for a SOAP Client fault (not an EET code).
+pub const SOAP_FAULT: i32 = -1000;
+
+/// -1 is a temporary problem; 8 may be technical. Both are worth resending.
+pub fn is_retryable(code: i32) -> bool {
+    matches!(code, -1 | 8)
+}
+
+/// Hours since the sale if it is older than the legal resend limit.
+fn overdue_hours(dat_trzby: &str) -> Option<i64> {
+    let t = DateTime::parse_from_rfc3339(dat_trzby).ok()?;
+    let h = (Utc::now() - t.with_timezone(&Utc)).num_hours();
+    (h >= RESEND_LIMIT_HOURS).then_some(h)
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::*;
+    use crate::model::Amount;
+
+    #[test]
+    fn send_line_shows_mode_and_filled_fields_only() {
+        let h = Header {
+            uuid_zpravy: "u-1".into(),
+            dat_odesl: "2026-12-15T18:00:05+01:00".into(),
+            prvni_zaslani: false,
+            overeni: false,
+        };
+        let mut d = SaleData {
+            eic_popl: "CZ00000019".into(),
+            eic_poverujiciho: None,
+            povereni_vice_popl: false,
+            id_jednotky: 11,
+            id_pokl: "L0001".into(),
+            porad_cis: "137062".into(),
+            dat_trzby: "2026-12-15T18:00:00+01:00".into(),
+            celk_trzba: Amount::from_halere(13700).unwrap(),
+            urceno_cerp_zuct: None,
+            cerp_zuct: None,
+        };
+        let line = describe_send("resend", 3, &h, &d);
+        assert_eq!(
+            line,
+            "EET send [resend, attempt 3] prvni_zaslani=false overeni=false uuid_zpravy=u-1 \
+             dat_odesl=2026-12-15T18:00:05+01:00 | eic_popl=CZ00000019 id_jednotky=11 \
+             id_pokl=L0001 porad_cis=137062 dat_trzby=2026-12-15T18:00:00+01:00 celk_trzba=137.00"
+        );
+        d.cerp_zuct = Some(Amount::from_halere(-500).unwrap());
+        d.eic_poverujiciho = Some("CZ12345678".into());
+        let line = describe_send("first send", 1, &h, &d);
+        assert!(line.ends_with("celk_trzba=137.00 eic_poverujiciho=CZ12345678 cerp_zuct=-5.00"));
+    }
+}

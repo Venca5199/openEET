@@ -1,0 +1,44 @@
+# openeet configuration. Copy to openeet.toml and fill in.
+
+# Your EIČ (= DIČ, e.g. "CZ12345678"). Must match the CN of the certificate.
+eic_popl = "CZ00000019"
+# Evidence unit (provozovna) number from DIS+ on MOJE daně.
+id_jednotky = 11
+# Name of this cash register, 1-20 chars of 0-9 a-z A-Z . , : ; / # - _ space.
+id_pokl = "QMP2000"
+
+# Cashier certificate (.p12) generated in DIS+. Relative paths are relative to this file.
+# This one is the shared Playground test certificate shipped for tests.
+certificate = "tests/fixtures/playground-CZ00000019.p12"
+# Better: leave this out and set OPENEET_CERT_PASSWORD in the environment.
+certificate_password = "aaaa1111"
+
+# "playground" (test, POK not valid), "production", or a full https URL.
+environment = "playground"   # povinné: playground | production
+# Response time limit in ms. The law requires at least 2000.
+timeout_ms = 2000
+# Directory for sales that are not confirmed yet (one small file each, deleted
+# after the POK arrives). Confirmed sales are never stored. On a Raspberry Pi
+# with a read-only system, point this to the writable data partition,
+# e.g. "/data/openeet/spool" (see docs/rpi-setup.md).
+spool_dir = "spool"
+# Seconds between resend rounds for unconfirmed sales.
+retry_interval_s = 60
+# Warn the cashier (on the register display, sale still goes through) when a sale
+# has been waiting unsent for longer than this many minutes; 0 = never.
+offline_warning_minutes = 60
+
+# How the register is connected:
+#   "quorion" = Quorion QMP 2000 (CZ EET firmware) in place of the old EET box,
+#               on USB (register param 203 = 19) or RS232 (param 203 = port number)
+#   "line"    = simple text protocol on stdin/stdout, for tests without a register
+register_link = "line"
+# Serial device: USB cable to the register = "/dev/ttyACM0",
+# USB-RS232 adapter = "/dev/ttyUSB0", RS232 on the Pi's GPIO pins = "/dev/serial0".
+# Recommended for USB: the fixed name from `ls -l /dev/serial/by-id/`, which
+# stays the same after the cable is unplugged and plugged back. The QMP 2000
+# (tested 2026-12-12) shows up as:
+#   /dev/serial/by-id/usb-STMicroelectronics_STR91x_Virtual_COM_Port_Demo_1.000-if00
+# With /dev/ttyACM0 openeet also tries /dev/ttyACM1, ... if the number changes.
+register_device = "/dev/ttyACM0"
+register_baud = 38400
