@@ -10,11 +10,10 @@ parametrů, ať je umíte vrátit. Během testu nedělejte Z uzávěrku.
 ## 1. Co budete potřebovat
 
 - Raspberry Pi 3, 4 nebo 5, zdroj, SD kartu (8 GB stačí), síťový kabel nebo Wi-Fi.
-- USB kabel A–B (tiskárnový) mezi RPi a pokladnou. Záloha: RS232 podle
-  `research/notes/quorion_rs232_to_rpi_wiring.md` (MAX3232 na GPIO).
+- USB kabel A–B (tiskárnový) mezi RPi a pokladnou. Záloha: RS232
+  přes převodník MAX3232 na GPIO.
 - Balíček `openeet-<verze>-aarch64.tar.gz` (64bitový Raspberry Pi OS) nebo `-armhf`
-  (32bitový). Na GitHubu: Actions → „Raspberry Pi build“ → poslední běh → Artifacts,
-  nebo Releases, až bude vydaná verze.
+  (32bitový) z [Releases](https://github.com/Venca5199/openEET/releases).
 - Na test stačí veřejný Playground certifikát, je v balíčku (`tests/fixtures/`) a
   `openeet.example.toml` ho už používá.
 
@@ -34,7 +33,7 @@ parametrů, ať je umíte vrátit. Během testu nedělejte Z uzávěrku.
 
 | # | Příkaz | Očekávaný výsledek |
 |---|---|---|
-| A1 | `./openeet --version` | `openeet 0.1.0` (program jde na RPi spustit) |
+| A1 | `./openeet --version` | `openeet 0.5.0` (program jde na RPi spustit) |
 | A2 | `./openeet -c openeet.toml check` | `VERIFIED` (certifikát, podpis i spojení na EET fungují) |
 | A3 | `./openeet -c openeet.toml sale 1 10.00` | `CONFIRMED POK …-ff (Playground, not valid)` |
 | A4 | simulátor pokladny, viz níže | `Echo OK` a `receipt: FIK: …-ff` |
@@ -73,7 +72,7 @@ Pak v terminálu 1 Enter. Simulátor pošle stav (6009), echo a prodej se dvěma
 | # | Na pokladně | Očekávaný výsledek | Výsledek |
 |---|---|---|---|
 | T1 | 6009 + TYPE (stav EET) | pokladna nehlásí chybu, v logu `status poll answered` | |
-| T2 | 6000 + TYPE (echo) | výpis „Release: openeet 0.1.0“, CZ00000019, 11, **Echo OK** | |
+| T2 | 6000 + TYPE (echo) | výpis „Release: openeet 0.5.0“, CZ00000019, 11, **Echo OK** | |
 | T3 | prodej, 2 položky v různých sazbách DPH (např. 121 Kč a 15 Kč) | účtenka s **FIK = POK** (končí `-ff`), v logu `150=` = celková částka, `155=` = číslo účtenky, `120=` = čas prodeje | |
 | T4 | storno / vratka | v logu záporná částka, účtenka s POK | |
 | T5 | odpojit síť od RPi, prodej | pokladna prodej dokončí (účtenka bez FIK), na RPi v `spool/` jeden soubor; po připojení sítě do 1 minuty `resend: 1 confirmed` a soubor zmizí | |

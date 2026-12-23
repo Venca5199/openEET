@@ -1,6 +1,6 @@
 [package]
 name = "openeet"
-version = "0.1.0"
+version = "0.5.0"
 edition = "2024"
 description = "EET 2.0 bridge for cash registers (Czech sales records, zákon 180/2026 Sb.), with a driver for the Quorion QMP 2000"
 license = "MIT"
