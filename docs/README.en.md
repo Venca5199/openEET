@@ -18,7 +18,7 @@ the register gets a hard error instead of a sale that could be lost. See
 Czech README and user manual: [../README.md](../README.md),
 [uzivatelska-prirucka.md](uzivatelska-prirucka.md).
 
-Status (11 Dec 2026): the EET 2.0 side is done and tested against the official
+Status (23 Dec 2026): the EET 2.0 side is done and tested against the official
 Playground. The Quorion QMP 2000 driver is done; the register side was tested on the
 real register against the box emulator (echo, sale, storno, offline, error 997,
 warning). The real openeet has also run a full day with the register against the Playground
