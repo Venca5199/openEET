@@ -182,6 +182,8 @@ při výpadku evidence se řiďte zákonem a pokyny Finanční správy.
 - Podrobný log pro hledání chyb: `sudo openeet-rpi debug on` (včetně XML pro EET a odpovědi),
   uložení do souboru `sudo openeet-rpi debug save` (do `/data/openeet/log/`), vypnutí
   `sudo openeet-rpi debug off`. Log se drží v paměti, na kartu se zapíše jen při `debug save`.
+- Je-li RPi připojené kabelem, wifi můžete vypnout: `sudo openeet-rpi wifi off`
+  (zpět `sudo openeet-rpi wifi on`). Nastavení platí i po restartu.
 
 ## 6. Nastavení a certifikát
 
