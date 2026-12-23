@@ -12,7 +12,8 @@ jobs:
           components: clippy
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-      - run: shellcheck tools/rpi/openeet-rpi.sh
+      - run: shellcheck tools/rpi/openeet-rpi.sh tests/rpi_wifi.sh
+      - run: bash tests/rpi_wifi.sh
       - name: Independent C14N + XSD check
         run: |
           pip install lxml

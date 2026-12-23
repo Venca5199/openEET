@@ -18,12 +18,12 @@ the register gets a hard error instead of a sale that could be lost. See
 Czech README and user manual: [../README.md](../README.md),
 [uzivatelska-prirucka.md](uzivatelska-prirucka.md).
 
-Status (11 Dec 2026): the EET 2.0 side is done and tested against the official
+Status (23 Dec 2026): the EET 2.0 side is done and tested against the official
 Playground. The Quorion QMP 2000 driver is done; the register side was tested on the
 real register against the box emulator (echo, sale, storno, offline, error 997,
-warning). Next phase: online testing, the real openeet with the register against the
-Playground ([hw-test.md](hw-test.md)). Ready-to-copy Raspberry Pi packages are built
-by GitHub Actions ("Raspberry Pi build"; a `v*` tag makes a release).
+warning). The real openeet has also run a full day with the register against the Playground
+([hw-test.md](hw-test.md)). Ready-to-copy Raspberry Pi packages are built
+by GitHub Actions ("Raspberry Pi build"; a `v*` tag publishes them under Releases).
 
 ## What EET 2.0 needs
 
@@ -104,9 +104,8 @@ matching emulator [tools/qmp_eet_box_emulator.py](../tools/qmp_eet_box_emulator.
 - [x] EET 2.0 client (signing, sending, resend within 48 h), tested on the Playground
 - [x] Quorion QMP 2000 driver, tested against the register simulator
 - [x] Raspberry Pi packages (aarch64, armhf) built by CI, install script with read-only system
-- [ ] Hardware test on the real register passed ([docs/hw-test.md](hw-test.md), sections 3–6)
-- [ ] Install script tested on a real Raspberry Pi (section 6)
-- [ ] Release tagged (`git tag v1.0.0 && git push --tags`) so the packages appear under Releases
+- [x] Echo, sale, void and a full day of sales from the real register, against the Playground
+- [ ] Power-cut test on the Raspberry Pi ([docs/hw-test.md](hw-test.md), section 6)
 - [ ] Production certificate from DIS+ and first live sale checked in DIS+ (section 7)
 
 ## Tests

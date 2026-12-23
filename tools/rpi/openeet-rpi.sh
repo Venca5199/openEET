@@ -17,6 +17,8 @@
 #   debug on|off                     detailed service log incl. the XML sent to EET
 #                                    and its reply (stays on after reboot until "off")
 #   debug save                       save the service log to /data/openeet/log/
+#   wifi on|off                      turn the wifi radio on or off (stays so after reboot;
+#                                    "off --force" also when there is no other connection)
 #
 # install and update also turn wifi power saving off (NetworkManager default).
 #
@@ -35,6 +37,7 @@ SELF=/usr/local/bin/openeet-rpi
 SELF_NAME=$(basename "$0")
 UNIT=/etc/systemd/system/openeet.service
 DEBUG_CONF=/etc/systemd/system/openeet.service.d/debug.conf
+WIFI_UNIT=/etc/systemd/system/openeet-wifi.service
 # openeet=trace adds the signed XML request and EET's reply to the log.
 DEBUG_LEVEL="debug,openeet=trace"
 
@@ -259,6 +262,7 @@ cmd_status() {
   else
     echo "datový oddíl:    NENÍ připojen nebo je jen pro čtení"
   fi
+  echo "wifi:            $(wifi_radio_state)"
   echo "úspora wifi:     $(wifi_powersave_state)"
   echo "služba:          $(systemctl is-active openeet.service 2>/dev/null || true)"
   echo "debug log:       $(debug_state)"
@@ -323,6 +327,61 @@ cmd_debug() {
   esac
 }
 
+wifi_radio_state() {
+  command -v nmcli >/dev/null || { echo "neznámá (chybí nmcli)"; return; }
+  case "$(LC_ALL=C nmcli radio wifi 2>/dev/null || true)" in
+    enabled)  echo zapnutá ;;
+    disabled) echo vypnutá ;;
+    *)        echo "neznámá (neběží NetworkManager?)" ;;
+  esac
+}
+
+# True when a default route goes through a physical non-wifi device.
+wired_connection() {
+  local dev
+  for dev in $(ip -o route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p'); do
+    if [ -e "/sys/class/net/$dev/device" ] && [ ! -e "/sys/class/net/$dev/wireless" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# A boot unit sets the radio, because NetworkManager remembers it only in /var,
+# which is in RAM when the protection is on. Written to the running system and,
+# with the protection on, also to the real one (like the debug drop-in).
+set_wifi_unit() {
+  local state=$1
+  local wants=/etc/systemd/system/multi-user.target.wants
+  local script="mkdir -p $wants && printf '%s\n' \
+    '[Unit]' 'Description=openeet: wifi radio $state' \
+    'After=NetworkManager.service' 'Before=NetworkManager-wait-online.service' '' \
+    '[Service]' 'Type=oneshot' 'ExecStart=/usr/bin/nmcli radio wifi $state' '' \
+    '[Install]' 'WantedBy=multi-user.target' > $WIFI_UNIT && ln -sf $WIFI_UNIT $wants/"
+  sh -c "$script"
+  if overlay_active; then on_real_system sh -c "$script"; fi
+  systemctl daemon-reload
+}
+
+cmd_wifi() {
+  local usage="použití: $SELF_NAME wifi on|off [--force]"
+  case "${1:-}" in
+    on|off) ;;
+    "") echo "wifi: $(wifi_radio_state)"; return ;;
+    *) die "$usage" ;;
+  esac
+  if [ $# -gt 2 ] || { [ $# -eq 2 ] && [ "$1 $2" != "off --force" ]; }; then die "$usage"; fi
+  need_root
+  command -v nmcli >/dev/null || die "chybí nmcli (NetworkManager)"
+  if [ "$1" = off ] && [ "${2:-}" != --force ] && ! wired_connection; then
+    die "RPi není připojené kabelem; bez wifi by nešly odesílat tržby ani vzdálené připojení. Připojte kabel, nebo použijte: sudo $SELF_NAME wifi off --force"
+  fi
+  # Saved first: turning wifi off may cut the ssh session running this script.
+  set_wifi_unit "$1"
+  nmcli radio wifi "$1"
+  echo "Wifi: $(wifi_radio_state). Platí i po restartu."
+}
+
 case "${1:-}" in
   install) shift; cmd_install "$@" ;;
   update)  shift; cmd_update "$@" ;;
@@ -331,5 +390,6 @@ case "${1:-}" in
   status)  cmd_status ;;
   log)     cmd_log ;;
   debug)   shift; cmd_debug "$@" ;;
-  *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  wifi)    shift; cmd_wifi "$@" ;;
+  *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

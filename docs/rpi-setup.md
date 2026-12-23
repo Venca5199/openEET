@@ -70,6 +70,8 @@ Další příkazy:
 | `sudo openeet-rpi debug on` | podrobný log služby včetně XML odeslaného do EET a odpovědi; platí i po restartu, jde i se zapnutou ochranou |
 | `sudo openeet-rpi debug save` | uloží log služby do `/data/openeet/log/openeet-<datum>.log` (log v paměti začíná posledním startem RPi) |
 | `sudo openeet-rpi debug off` | vrátí běžný log |
+| `sudo openeet-rpi wifi off` | vypne wifi (RPi na kabelu); platí i po restartu, jde i se zapnutou ochranou. Bez jiného připojení odmítne, vynutí se `wifi off --force` |
+| `sudo openeet-rpi wifi on` | zapne wifi; platí i po restartu |
 | `sudo openeet-rpi ro-off && sudo reboot` | vypne ochranu (údržba, aktualizace systému) |
 | `sudo ./openeet-rpi.sh update ./openeet` | ve složce nového balíčku: nahradí program i skript `openeet-rpi` (jen při vypnuté ochraně) |
 | `sudo openeet-rpi ro-on && sudo reboot` | znovu zapne ochranu |
@@ -77,7 +79,9 @@ Další příkazy:
 `install` i `update` také vypnou úsporu energie wifi (soubor
 `/etc/NetworkManager/conf.d/99-openeet-wifi-powersave.conf`), protože se zapnutou úsporou
 wifi na RPi vypadávala. `status` ukazuje její stav (`off` = vypnuto). Nejspolehlivější
-je ale kabel (ethernet) a kvalitní napájecí zdroj.
+je ale kabel (ethernet) a kvalitní napájecí zdroj. S kabelem wifi vypněte
+(`sudo openeet-rpi wifi off`): nepoužitá wifi, která se nedokáže připojit, zaplňuje
+systémový log. Stav uchovává služba `openeet-wifi.service`, která ho nastaví při každém startu.
 
 Jak ochrana funguje: skript použije `overlayroot` stejně jako `raspi-config` (Performance
 Options → Overlay File System), ale s volbou `recurse=0`. Bez ní by overlay zmrazil i oddíl

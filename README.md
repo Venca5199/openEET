@@ -41,7 +41,7 @@ Jak to funguje:
   nespouštějte BootBlock, nahrávání firmwaru ani tovární reset: přišli byste o českou
   verzi firmwaru s EET a její aktivaci.
 
-## Stav projektu (15. 12. 2026)
+## Stav projektu (23. 12. 2026)
 
 openeet běží na Raspberry Pi se skutečnou pokladnou QMP 2000 a odesílá tržby na
 testovací server EET 2.0 (Playground).
@@ -57,16 +57,16 @@ Hotovo a ověřeno:
 - [x] Samo se znovu připojí po odpojení a připojení USB kabelu (s cestou `/dev/serial/by-id/…`)
 - [x] Celodenní provoz jako služba na RPi včetně výpadku Wi-Fi: tržby počkaly ve frontě,
       pokladna ukázala varování a po obnovení spojení se všechny odeslaly
+- [x] První odeslání po delší nečinnosti (23. 12.): celý den provozu proti Playgroundu,
+      všechny tržby potvrzené napoprvé
 - [x] Balíčky pro Raspberry Pi (aarch64, armhf) z GitHub Actions a instalační skript
       se systémem jen pro čtení
 
 Zbývá:
 
-- [ ] Ověřit na RPi opravy z 15. 12. (první odeslání po delší nečinnosti, vypnutá úspora
-      energie Wi-Fi, ladicí log)
+- [ ] Ověřit na RPi vypnutí úspory energie Wi-Fi a nový příkaz `openeet-rpi wifi on|off`
 - [ ] Test výpadku proudu ([docs/hw-test.md](docs/hw-test.md), kapitola 6)
 - [ ] Ověření ostrého certifikátu: ostrý server zatím nepřijímá spojení, zkusit znovu v lednu 2027
-- [ ] Vydání verze (`git tag v1.0.0 && git push --tags`), balíčky se pak objeví v Releases
 - [ ] První ostrá tržba a její kontrola v DIS+ (kapitola 7)
 
 ## Co EET 2.0 vyžaduje
@@ -107,8 +107,8 @@ Soubory `.p12` od CA EET používají šifru RC2, kterou OpenSSL 3 načte jen s 
 
 Příkazy: `run`, `sale`, `check`, `retry`, `requeue`, `status`, `sign` (viz `openeet --help`).
 
-Hotové balíčky pro Raspberry Pi: GitHub → Actions → „Raspberry Pi build“ → poslední běh
-→ Artifacts (`openeet-aarch64` pro 64bitový, `openeet-armhf` pro 32bitový Raspberry Pi OS).
+Hotové balíčky pro Raspberry Pi jsou v [Releases](https://github.com/Venca5199/openEET/releases)
+(`aarch64` pro 64bitový, `armhf` pro 32bitový Raspberry Pi OS).
 
 ## Jiné pokladny
 
