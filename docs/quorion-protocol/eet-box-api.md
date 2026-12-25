@@ -92,8 +92,8 @@ no answer = sale blocked. All resending is openeet's job.
 
 ### Register resending a receipt (153=1 / `999=… offline`)
 openeet resends unconfirmed sales by itself. If the register also resends one, openeet matches it by
-receipt number + time + amount: still in the spool → that entry is sent (no new sale); confirmed in the last
-1000 sales → the same POK is returned without sending. Only after an RPi restart can an already confirmed
+receipt number + time + amount. If the sale is still in the spool, openeet sends that entry (no new sale). If it is
+among the last 1000 confirmed sales, openeet returns the same POK without sending. Only after an RPi restart can an already confirmed
 sale go out twice; EET 2.0 treats matching data as the same sale (interface spec § 4).
 
 ## 4. Reply lines (box → register)
@@ -128,8 +128,8 @@ Prints "Version: V1.10", "Release: <000>", two lines with values of 005 and 007,
 ACKs it, and after `999` answers with status 0 + dummy FIK/BKP (or `--offline` → BKP+PKP, `--error N`).
 Use it to confirm the [GUESS] rows: make an echo, then a sale with known amounts in 2 VAT groups, and compare the log.
 
-## 7. What the EET 2.0 bridge needs from this
-The register gives everything EET 2.0 needs per sale (time, receipt no., total, VAT split, serial). It expects back
-status 0 and a FIK-like 39-char code. EET 2.0 has no FIK/BKP/PKP: the bridge can return status 0 with the EET 2.0
-confirmation code formatted into 002 or leave 002 empty and send a short BKP, so the receipt prints cleanly [GUESS:
-pick after testing what the register prints].
+## 7. How openeet uses this
+From each sale openeet takes the total (150) and the receipt number (155). The sale time comes from the RPi clock
+(see "Sale time" above). For a confirmed sale openeet answers with status 0 and puts the EET 2.0 confirmation code (POK, 39 chars) into 002,
+which the register prints as FIK. When EET did not answer, the status is also 0 and 002 is empty. EET 2.0 has no BKP, so 006 carries
+only zeros.

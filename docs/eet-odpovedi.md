@@ -10,7 +10,7 @@ Co pokladna dělá s odpovědí:
 - **101≠0 + text 110–118**: varování na displeji, prodej proběhne, u DIČ na účtence je značka.
 - **001≠0 (997) + text 010–018**: chyba na displeji, **prodej neprojde**. Po CLEAR se dá zaplatit znovu.
 
-Všechny testy jsou bez sítě: připravená odpověď EET → openeet → řádky pro pokladnu.
+Testy nepotřebují síť. Předají openeet připravenou odpověď EET a zkontrolují řádky pro pokladnu.
 Soubor `tests/register_flow.rs` (RF), případně `src/response.rs` (R), `tests/service.rs` (S),
 `tests/http.rs` (H, skutečné HTTP spojení na zkušební server v testu) a `tests/certificate.rs` (C).
 

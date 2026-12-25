@@ -9,14 +9,15 @@ při úpravě nastavení nebo když se tržbu nepodaří odeslat.
 | Kde | Co | Režim |
 |---|---|---|
 | systémový oddíl | Raspberry Pi OS, program `/usr/local/bin/openeet`, spouštěcí skript, záložní kopie nastavení a certifikátu v `/etc/openeet/` | jen pro čtení (overlay) |
-| oddíl `data` → `/data/openeet/` | `openeet.toml` (nastavení), `certifikat.p12`, `heslo`, `spool/` (neodeslané tržby) | zapisovatelný |
+| oddíl `data`, složka `/data/openeet/` | `openeet.toml` (nastavení), `certifikat.p12`, `heslo`, `spool/` (neodeslané tržby) | zapisovatelný |
 
 - Nastavení a certifikát změníte kdykoli bez vypínání ochrany (upravit soubor
   v `/data/openeet/`, pak `sudo systemctl restart openeet`).
-- Program je na chráněném oddílu: aktualizace = vypnout ochranu, `update`, zapnout ochranu.
+- Program je na chráněném oddílu. Při aktualizaci vypněte ochranu, spusťte `update` a ochranu
+  znovu zapněte.
 - Když je datový oddíl poškozený nebo chybí, spustí se program se záložní kopií nastavení
-  z `/etc/openeet/`. Neodeslané tržby pak leží jen v RAM (overlay chráněného systému) a při
-  výpadku proudu by se ztratily: prodej dál funguje, ale pokladna při každém placení ukáže
+  z `/etc/openeet/`. Neodeslané tržby jsou pak jen v RAM (overlay chráněného systému) a při
+  výpadku proudu by se ztratily. Prodej dál funguje, ale pokladna při každém placení ukáže
   varování „EET: chyba ulozeni dat na RPi“ a `status` hlásí WARNING. Opravte datový oddíl.
 
 ## Co openeet ukládá
@@ -39,7 +40,8 @@ při úpravě nastavení nebo když se tržbu nepodaří odeslat.
 
 ## Instalace skriptem
 
-Skript [tools/rpi/openeet-rpi.sh](../tools/rpi/openeet-rpi.sh) udělá vše ostatní.
+Kartu připravíte ručně (krok 1). Program, nastavení a službu nainstaluje skript
+[tools/rpi/openeet-rpi.sh](../tools/rpi/openeet-rpi.sh).
 
 1. Připravte kartu s Raspberry Pi OS. V PC (např. GParted) zmenšete systémový oddíl a za
    něj vytvořte oddíl **ext4, 128–512 MB, s popiskem `data`**. Místo něj může být USB flash
@@ -84,8 +86,8 @@ je ale kabel (ethernet) a kvalitní napájecí zdroj. S kabelem wifi vypněte
 systémový log. Stav uchovává služba `openeet-wifi.service`, která ho nastaví při každém startu.
 
 Jak ochrana funguje: skript použije `overlayroot` stejně jako `raspi-config` (Performance
-Options → Overlay File System), ale s volbou `recurse=0`. Bez ní by overlay zmrazil i oddíl
-`/data` a neodeslané tržby by se po restartu ztratily. Zároveň nastaví boot oddíl jen pro čtení.
+Options → Overlay File System), ale s volbou `recurse=0`. Bez ní by overlay zahrnul i oddíl
+`/data`, zápisy by zůstaly jen v RAM a neodeslané tržby by se po restartu ztratily. Zároveň nastaví boot oddíl jen pro čtení.
 
 ## Kontrola
 

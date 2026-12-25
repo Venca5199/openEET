@@ -1,6 +1,7 @@
 # Test na Raspberry Pi a pokladně Quorion QMP 2000
 
-Cíl: ověřit celý řetězec pokladna → RPi (openeet) → EET 2.0 Playground → zpět na účtenku.
+Cíl: ověřit, že tržba projde z pokladny přes openeet na RPi do EET 2.0 (Playground) a že se
+vrácený POK vytiskne na účtenku.
 Když projdou všechny body v kapitole 5, je projekt připravený k dodání.
 
 Zásady pro pokladnu: **nikdy** BootBlock, nahrávání firmwaru ani tovární reset (přišli
@@ -19,7 +20,7 @@ parametrů, ať je umíte vrátit. Během testu nedělejte Z uzávěrku.
 
 ## 2. Příprava RPi
 
-1. Raspberry Pi Imager → Raspberry Pi OS Lite (64-bit), v nastavení zapnout SSH a Wi-Fi.
+1. V Raspberry Pi Imageru nahrajte na kartu Raspberry Pi OS Lite (64-bit) a v nastavení zapněte SSH a Wi-Fi.
 2. Datový oddíl `data` podle [rpi-setup.md](rpi-setup.md) (stačí až pro krok 6).
 3. Nahrát a rozbalit balíček:
    ```
@@ -82,7 +83,7 @@ Po testu pošlete: `test-pokladna.log`, fotky účtenek z T2–T5 a vyplněný s
 Ověřeno 10. 12. 2026: když RPi neodpovídá vůbec, pokladna ohlásí chybu logu a prodej
 zablokuje (tržbu si sama nepamatuje). Stav 0 bez FIK prodej dokončí, nenulový stav ho zablokuje.
 
-Co hlavně sledovat:
+Sledujte:
 - jestli pokladna POK v poli FIK přijme a vytiskne celý,
 - co vytiskne u řádku BKP (posíláme samé nuly),
 - jak se zachová při offline odpovědi (T5): dokončí prodej, nebo hlásí chybu,
