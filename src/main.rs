@@ -1,19 +1,21 @@
 use std::io::{self, BufReader};
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
+use openeet::bridge::{serve, serve_reconnecting};
 use openeet::cert::CashierCert;
 use openeet::client::HttpTransport;
 use openeet::config::{Config, LinkKind};
 use openeet::message::{build_signed_request, new_header};
 use openeet::model::{Amount, RegisterSale, SaleData, format_datetime};
 use openeet::spool::{OpenError, Receipt, Spool, State, in_ram};
-use openeet::quorion::{self, QuorionLink};
+use openeet::quorion::{BoxInfo, QuorionLink, open_register};
 use openeet::response::Warning;
-use openeet::register::{LineLink, RegisterLink, format_outcome};
+use openeet::register::LineLink;
 use openeet::service::{Check, EetService, Outcome};
 use openeet::Result;
 
@@ -106,16 +108,6 @@ fn build(cfg: &Config, spool: Spool) -> Result<EetService> {
     EetService::new(cfg.identity(), cert, Box::new(transport), spool)
 }
 
-/// Serves the register until its link ends or fails.
-fn serve(link: &mut dyn RegisterLink, svc: &EetService) -> Result<()> {
-    while let Some(sale) = link.next_sale()? {
-        let outcome = svc.record(&sale);
-        log::info!("{}", format_outcome(&sale, &outcome));
-        link.report(&sale, &outcome)?;
-    }
-    Ok(())
-}
-
 fn print_outcome(o: &Outcome) {
     match o {
         Outcome::Confirmed { pok, test, warnings } => {
@@ -136,6 +128,7 @@ fn print_check(c: &Check) {
         }
         Check::NoAnswer { reason } => println!("NO ANSWER  {reason}"),
         Check::Rejected { code, text } => println!("REJECTED  {code}: {text}"),
+        Check::CertificateExpired => println!("REJECTED  the certificate has expired"),
         Check::Invalid { text } => println!("INVALID  {text}"),
     }
 }
@@ -178,61 +171,27 @@ fn real_main() -> Result<()> {
                     std::thread::sleep(every);
                 }
             });
-            if cfg.register_link == LinkKind::Line {
-                let mut link = LineLink::new(BufReader::new(io::stdin()), io::stdout());
-                return serve(&mut link, &svc);
-            }
-            // The register link never ends the program: if the port is missing
-            // (register off, USB unplugged) or breaks, keep resending in the
-            // background and reopen the port.
-            let info = quorion::BoxInfo {
-                release: format!("openeet {}", env!("CARGO_PKG_VERSION")),
-                eic: cfg.eic_popl.clone(),
-                unit: cfg.id_jednotky.to_string(),
-                delegating: cfg.eic_poverujiciho.clone(),
-            };
-            let mut link: Option<QuorionLink<Box<dyn serialport::SerialPort>>> = None;
-            let mut port_missing_logged = false;
-            loop {
-                let (port, dev) = match quorion::open_register(&cfg.register_device, cfg.register_baud) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        if !port_missing_logged {
-                            log::error!("register: cannot open {}: {e}; retrying", cfg.register_device);
-                            port_missing_logged = true;
-                        }
-                        std::thread::sleep(Duration::from_secs(2));
-                        continue;
-                    }
-                };
-                port_missing_logged = false;
-                log::info!("register: Quorion on {dev} @ {}", cfg.register_baud);
-                let l = match link.as_mut() {
-                    Some(l) => {
-                        l.set_port(port);
-                        l
-                    }
-                    None => {
-                        let echo_svc = Arc::clone(&svc);
-                        let warn_svc = Arc::clone(&svc);
-                        let limit = chrono::Duration::minutes(cfg.offline_warning_minutes as i64);
-                        let warn_on = cfg.offline_warning_minutes > 0;
-                        link.insert(
-                            QuorionLink::new(port, info.clone(), Box::new(move || quorion::echo_check(&echo_svc)))
-                                .with_warning(Box::new(move || {
-                                    warn_svc.register_warning(warn_on.then_some(limit))
-                                })),
-                        )
-                    }
-                };
-                match serve(l, &svc) {
-                    Ok(()) => log::warn!("register: link closed; reopening"),
-                    Err(e) => log::error!("register: link error: {e}; reopening"),
+            let offline_limit = (cfg.offline_warning_minutes > 0)
+                .then(|| chrono::Duration::minutes(cfg.offline_warning_minutes as i64));
+            match cfg.register_link {
+                LinkKind::Line => {
+                    let mut link = LineLink::new(BufReader::new(io::stdin()), io::stdout());
+                    serve(&mut link, &svc, offline_limit)
                 }
-                // Release the old device now; otherwise the replugged register
-                // re-enumerates as the next /dev/ttyACM number.
-                l.close_port();
-                std::thread::sleep(Duration::from_secs(2));
+                LinkKind::Quorion => {
+                    let mut link = QuorionLink::new(BoxInfo {
+                        release: format!("openeet {}", env!("CARGO_PKG_VERSION")),
+                        eic: cfg.eic_popl.clone(),
+                        unit: cfg.id_jednotky.to_string(),
+                        delegating: cfg.eic_poverujiciho.clone(),
+                    });
+                    let open = || open_register(&cfg.register_device, cfg.register_baud);
+                    serve_reconnecting(&mut link, &svc, offline_limit, open, || {
+                        std::thread::sleep(Duration::from_secs(2));
+                        ControlFlow::Continue(())
+                    });
+                    Ok(())
+                }
             }
         }
         Cmd::Sale { number, amount, time } => {

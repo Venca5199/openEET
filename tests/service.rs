@@ -8,7 +8,7 @@ use openeet::cert::CashierCert;
 use openeet::client::{PostResult, Transport};
 use openeet::model::{RegisterIdentity, RegisterSale};
 use openeet::spool::{Spool, State};
-use openeet::service::{EetService, Outcome};
+use openeet::service::{CashierWarning, EetService, Outcome};
 
 fn test_cert() -> CashierCert {
     let der = std::fs::read(concat!(
@@ -198,12 +198,12 @@ fn offline_warning_after_limit() {
     let s = Script::default();
     s.replies.lock().unwrap().push(PostResult::NoAnswer("timeout".into()));
     let svc = service(&s);
-    assert!(svc.offline_warning(chrono::Duration::minutes(60)).is_none());
+    assert!(svc.register_warning(Some(chrono::Duration::minutes(60))).is_none());
     // The test sale is from 2026-12-05, so it is long past the limit.
     assert!(matches!(svc.record(&sale("7", "10")), Outcome::Queued { .. }));
-    let w = svc.offline_warning(chrono::Duration::minutes(60)).unwrap();
-    assert!(w.starts_with("EET OFFLINE: 1 neodeslanych"), "{w}");
-    assert!(svc.offline_warning(chrono::Duration::days(3650)).is_none());
+    let w = svc.register_warning(Some(chrono::Duration::minutes(60))).unwrap();
+    assert!(matches!(w, CashierWarning::Offline { count: 1, .. }), "{w:?}");
+    assert!(svc.register_warning(Some(chrono::Duration::days(3650))).is_none());
 }
 
 #[test]
@@ -240,7 +240,7 @@ fn sale_is_saved_before_sending_and_sold_with_warning_without_storage() {
     s2.replies.lock().unwrap().extend([ok_reply(POK), PostResult::NoAnswer("down".into()), ok_reply(POK)]);
     let svc2 = service_on_disk(&s2, &file);
     assert!(matches!(svc2.record(&sale("9", "10")), Outcome::Confirmed { .. }));
-    assert!(svc2.register_warning(None).unwrap().contains("chyba ulozeni dat"));
+    assert_eq!(svc2.register_warning(None), Some(CashierWarning::Storage));
     assert!(matches!(svc2.record(&sale("10", "10")), Outcome::Queued { .. }));
     assert_eq!(svc2.retry_pending().unwrap(), (1, 0, 0));
 }
@@ -286,8 +286,7 @@ fn corrupt_spool_file_warns_the_cashier() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("x.json"), b"garbage").unwrap();
     let svc = service_on_disk(&Script::default(), dir.path());
-    let w = svc.register_warning(None).unwrap();
-    assert!(w.contains("1 poskozenych"), "{w}");
+    assert_eq!(svc.register_warning(None), Some(CashierWarning::CorruptSales(1)));
 }
 
 #[test]
@@ -301,8 +300,7 @@ fn spool_in_ram_sells_with_a_warning() {
     s.replies.lock().unwrap().push(ok_reply(POK));
     let svc = service_on_disk(&s, dir.path());
     assert!(matches!(svc.record(&sale("1", "10")), Outcome::Confirmed { .. }));
-    let w = svc.register_warning(None).unwrap();
-    assert!(w.contains("chyba ulozeni dat"), "{w}");
+    assert_eq!(svc.register_warning(None), Some(CashierWarning::Storage));
 }
 
 /// The background resend and the register can hit the same sale at the same

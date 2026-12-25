@@ -88,7 +88,7 @@ server spuštěný v testu (bez TLS; https se ověřuje ručně proti Playground
 Celý program (`openeet run`) s pokladnou na skutečném terminálu (pseudo-tty místo `/dev/ttyACM0`):
 echo test, prodej offline, uložení na disk: `tests/cli.rs` `run_serves_the_register_on_a_tty`.
 Spojení s pokladnou (NAK, pokladna neodpovídá, useknutý požadavek, nepoužitelný požadavek, opakovaný řádek):
-testy v `src/quorion.rs`.
+testy v `src/quorion/link.rs`. Pokladna, která se odpojí a znovu připojí: `tests/bridge.rs`.
 
 ## Co openeet vědomě nekontroluje
 

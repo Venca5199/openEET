@@ -59,7 +59,7 @@ Commands: `run`, `sale`, `check`, `retry`, `requeue`, `status`, `sign`
 ## Register side
 
 Everything register-specific is behind the `RegisterLink` trait in
-[src/register.rs](../src/register.rs): `next_sale()` delivers a sale,
+[src/register.rs](../src/register.rs): `next()` delivers a sale or an echo test,
 `report()` sends the outcome back.
 
 With `register_link = "line"`, `openeet run` speaks a line protocol on
@@ -76,7 +76,7 @@ bridge   → OK|<receipt no>|<POK>[|TEST]
 ### Quorion QMP 2000
 
 `register_link = "quorion"` makes openeet take the place of the old Quorion EET box:
-[src/quorion.rs](../src/quorion.rs) speaks the box protocol on `register_device`
+[src/quorion/](../src/quorion/) speaks the box protocol on `register_device`
 (USB: register parameter 203 = 19, `/dev/ttyACM0`; RS232: 203 = port number).
 The total (150) and receipt number (155) go to EET. The sale time comes from the
 Raspberry Pi clock, or from the register (120) until that clock is synchronised.

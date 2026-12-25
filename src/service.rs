@@ -12,7 +12,7 @@ use crate::cert::CashierCert;
 use crate::client::{PostResult, Transport};
 use crate::error::Result;
 use crate::message::{Header, build_signed_request, new_header};
-use crate::model::{RegisterIdentity, RegisterSale, SaleData, format_datetime};
+use crate::model::{Amount, RegisterIdentity, RegisterSale, SaleData, format_datetime};
 use crate::response::{Reply, Warning, error_code_meaning, parse_reply};
 use crate::spool::{Entry, Receipt, Spool, State, is_repeat, sale_key};
 
@@ -68,8 +68,22 @@ pub enum Check {
     Valid { warnings: Vec<Warning> },
     Rejected { code: i32, text: String },
     NoAnswer { reason: String },
+    /// Found before sending anything.
+    CertificateExpired,
     /// The test sale itself cannot be put into an EET message.
     Invalid { text: String },
+}
+
+/// Something the cashier should know; the sale goes on. The register driver
+/// writes the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CashierWarning {
+    /// Unsent sales are not safe on disk (partition missing, read-only, full, damaged).
+    Storage,
+    /// So many sale files cannot be read and need a person.
+    CorruptSales(usize),
+    /// Sales have been waiting too long.
+    Offline { count: usize, oldest: chrono::Duration },
 }
 
 /// Everything openeet knows about sales. One lock covers it, so a sale is
@@ -316,6 +330,24 @@ impl EetService {
         })
     }
 
+    /// Tests the whole way to EET, as the register's echo test wants it: the
+    /// certificate and one message in verification mode.
+    pub fn check_setup(&self) -> Result<Check> {
+        if let Ok(d) = self.cert.days_left()
+            && d < 0
+        {
+            return Ok(Check::CertificateExpired);
+        }
+        self.verify(&RegisterSale {
+            porad_cis: format!("ECHO{}", Utc::now().timestamp()),
+            dat_trzby: Utc::now().with_timezone(&chrono_tz::Europe::Prague).naive_local(),
+            celk_trzba: Amount::from_halere(100).expect("1.00 is a valid amount"),
+            id_pokl: None,
+            urceno_cerp_zuct: None,
+            cerp_zuct: None,
+        })
+    }
+
     /// Unconfirmed (pending) sales: how many, and how old the oldest one is.
     pub fn unsent_summary(&self) -> Option<(usize, chrono::Duration)> {
         self.with_spool(|s| {
@@ -329,34 +361,19 @@ impl EetService {
         })
     }
 
-    /// Non-blocking warning for the register's display on each payment:
-    /// unsent sales not safe on disk (partition missing, read-only, full,
-    /// damaged) or unreadable sale files
-    /// (always), or the offline warning when `offline`
-    /// is set and sales have waited longer than that.
-    pub fn register_warning(&self, offline: Option<chrono::Duration>) -> Option<String> {
+    /// Warning for the cashier at each payment: storage trouble always, unsent
+    /// sales once the oldest has waited longer than `offline_limit` (None = never).
+    pub fn register_warning(&self, offline_limit: Option<chrono::Duration>) -> Option<CashierWarning> {
         let (storage, corrupt) = self.with_spool(|s| (s.storage_problem(), s.corrupt()));
         if storage.is_some() {
-            return Some("EET: chyba ulozeni dat na RPi (datovy oddil). Zavolejte servis.".into());
+            return Some(CashierWarning::Storage);
         }
         if corrupt > 0 {
-            return Some(format!("EET: {corrupt} poskozenych zaznamu trzeb na RPi. Zavolejte servis."));
+            return Some(CashierWarning::CorruptSales(corrupt));
         }
-        self.offline_warning(offline?)
-    }
-
-    /// Text for the cashier when sales have been waiting longer than `limit`.
-    pub fn offline_warning(&self, limit: chrono::Duration) -> Option<String> {
-        let (n, age) = self.unsent_summary()?;
-        if age < limit {
-            return None;
-        }
-        let age = if age.num_hours() >= 1 {
-            format!("{} h", age.num_hours())
-        } else {
-            format!("{} min", age.num_minutes())
-        };
-        Some(format!("EET OFFLINE: {n} neodeslanych, nejstarsi {age}. Zkontrolujte internet."))
+        let limit = offline_limit?;
+        let (count, oldest) = self.unsent_summary()?;
+        (oldest >= limit).then_some(CashierWarning::Offline { count, oldest })
     }
 
     /// Resends every pending sale once. Returns (confirmed, still pending, rejected).
@@ -446,7 +463,6 @@ fn overdue_hours(dat_trzby: &DateTime<FixedOffset>) -> Option<i64> {
 #[cfg(test)]
 mod describe_tests {
     use super::*;
-    use crate::model::Amount;
 
     #[test]
     fn send_line_shows_mode_and_filled_fields_only() {

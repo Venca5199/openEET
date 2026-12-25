@@ -1,39 +1,16 @@
-//! Quorion QMP 2000 (Czech EET firmware H4191024CZ) as the register link.
-//!
-//! The register talks to "the EET box" over USB (param 203 = 19, appears on the
-//! Raspberry Pi as `/dev/ttyACM0`) or RS232 (param 203 = 1..8). openeet takes
-//! the box's place. Protocol (see docs/quorion-protocol/eet-box-api.md):
-//!
-//! - Frame: `10 02` + payload (each `10` doubled) + `10 03` + CRC-16/MODBUS, high byte first.
-//! - Payload = one text line `NNN=value`. Every frame is acknowledged with a
-//!   one-byte frame `06` (ACK) or `15` (NAK, sender repeats).
-//! - The register sends its request line by line and ends it with `999=... <kind>`
-//!   (kind `receipt`, `offline`, `echo`, `test`). The box then answers line by
-//!   line the same way and ends with `999=`.
-//! - Status poll (P-mode 6009): the single line `000=V1.10`, ACK only.
-//!
-//! What the register gets back (reply tags the register reads):
-//! - `001` status (`0` = OK), `002` FIK = 39 chars hex with dashes. The EET 2.0
-//!   POK has exactly this shape (UUID + `-` + 2 hex), so it goes into `002` and
-//!   the register prints it where it used to print the FIK.
-//! - `006` BKP (44 chars), `010..018` error text lines, `000` box release,
-//!   `005` / `007` shown on the echo slip.
+//! The conversation with the register over a serial device.
 
 use std::io::{ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
 
 use chrono::NaiveDateTime;
 
+use super::frame::{ACK, Decoder, NAK, build_frame, decode_cp1250, encode_cp1250};
+use super::messages::{BoxInfo, echo_for, echo_lines, parse_request, reply_for};
 use crate::error::{Error, Result};
-use crate::model::{Amount, RegisterSale};
-use crate::register::RegisterLink;
-use crate::service::{Check, Outcome};
-
-const DLE: u8 = 0x10;
-const STX: u8 = 0x02;
-const ETX: u8 = 0x03;
-const ACK: u8 = 0x06;
-const NAK: u8 = 0x15;
+use crate::model::RegisterSale;
+use crate::register::{Event, RegisterLink};
+use crate::service::{CashierWarning, Check, Outcome};
 
 /// Waiting for the register's ACK after each reply line (the register waits 5 s per line).
 const ACK_TIMEOUT: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(3) };
@@ -41,354 +18,19 @@ const SEND_TRIES: usize = 3;
 /// A request whose lines stop arriving for this long is dropped.
 const LINE_GAP: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(10) };
 
-/// BKP filler: 40 hex digits in the BKP layout. EET 2.0 has no BKP, but the
-/// register prints the line always, filled with zeros when 006 is missing.
-const BKP_FILLER: &str = "00000000-00000000-00000000-00000000-00000000";
-
-/// Status codes the register knows from the old box (manual: 991..999).
-pub const STATUS_SERVER_ERROR: i32 = 997;
-pub const STATUS_NO_SETTINGS: i32 = 996;
-pub const STATUS_CERT_EXPIRED: i32 = 995;
-
-pub fn crc16_modbus(data: &[u8]) -> u16 {
-    let mut crc: u16 = 0xFFFF;
-    for &b in data {
-        crc ^= b as u16;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xA001 } else { crc >> 1 };
-        }
-    }
-    crc
-}
-
-pub fn build_frame(payload: &[u8]) -> Vec<u8> {
-    let crc = crc16_modbus(payload);
-    let mut f = Vec::with_capacity(payload.len() + 6);
-    f.extend_from_slice(&[DLE, STX]);
-    for &b in payload {
-        f.push(b);
-        if b == DLE {
-            f.push(DLE);
-        }
-    }
-    f.extend_from_slice(&[DLE, ETX, (crc >> 8) as u8, crc as u8]);
-    f
-}
-
-/// Longest frame payload kept; anything longer is garbage.
-const MAX_FRAME: usize = 1024;
-
-/// Byte-by-byte frame decoder (DLE STX / DLE ETX framing).
-#[derive(Default)]
-struct Decoder {
-    state: u8,
-    buf: Vec<u8>,
-    crc_hi: u8,
-}
-
-impl Decoder {
-    /// Feeds one byte; returns a complete frame with a good CRC.
-    fn push(&mut self, x: u8) -> Option<Vec<u8>> {
-        match self.state {
-            1 => {
-                self.state = 0;
-                match x {
-                    STX => self.buf.clear(),
-                    ETX => self.state = 2,
-                    _ => self.buf.push(x),
-                }
-            }
-            2 => {
-                self.crc_hi = x;
-                self.state = 3;
-            }
-            3 => {
-                self.state = 0;
-                let data = std::mem::take(&mut self.buf);
-                if (((self.crc_hi as u16) << 8) | x as u16) == crc16_modbus(&data) {
-                    return Some(data);
-                }
-                log::warn!("quorion: bad CRC, frame dropped: {:02x?}", data);
-            }
-            _ if x == DLE => self.state = 1,
-            _ => {
-                // Line noise or a wrong baud rate must not grow memory
-                // forever (the register itself caps a frame at 255 bytes).
-                if self.buf.len() >= MAX_FRAME {
-                    self.buf.clear();
-                }
-                self.buf.push(x)
-            }
-        }
-        None
-    }
-}
-
-const CP1250: &[(char, u8)] = &[
-    ('á', 0xE1), ('č', 0xE8), ('ď', 0xEF), ('é', 0xE9), ('ě', 0xEC), ('í', 0xED), ('ň', 0xF2),
-    ('ó', 0xF3), ('ř', 0xF8), ('š', 0x9A), ('ť', 0x9D), ('ú', 0xFA), ('ů', 0xF9), ('ý', 0xFD),
-    ('ž', 0x9E), ('Á', 0xC1), ('Č', 0xC8), ('Ď', 0xCF), ('É', 0xC9), ('Ě', 0xCC), ('Í', 0xCD),
-    ('Ň', 0xD2), ('Ó', 0xD3), ('Ř', 0xD8), ('Š', 0x8A), ('Ť', 0x8D), ('Ú', 0xDA), ('Ů', 0xD9),
-    ('Ý', 0xDD), ('Ž', 0x8E),
-];
-
-/// Text to the register's code page (cp1250, Czech letters; others become '?').
-pub fn encode_cp1250(s: &str) -> Vec<u8> {
-    s.chars()
-        .map(|c| {
-            if c.is_ascii() && !c.is_ascii_control() {
-                c as u8
-            } else {
-                CP1250.iter().find(|(k, _)| *k == c).map(|(_, v)| *v).unwrap_or(b'?')
-            }
-        })
-        .collect()
-}
-
-pub fn decode_cp1250(b: &[u8]) -> String {
-    b.iter()
-        .map(|&x| {
-            if x.is_ascii() {
-                x as char
-            } else {
-                CP1250.iter().find(|(_, v)| *v == x).map(|(k, _)| *k).unwrap_or('?')
-            }
-        })
-        .collect()
-}
-
-/// What the register asked for, from the kind word in its `999=` line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Request {
-    Sale(RegisterSale),
-    Echo,
-}
-
-/// Turns the request lines into a sale (or echo).
-///
-/// Used tags: 120 sale time, 150 total, 155 receipt number, 153 = repeated send.
-/// VAT lines 121..129 are not needed by EET 2.0 and only logged.
-pub fn parse_request(lines: &[String]) -> Result<Request> {
-    let end = lines.last().map(String::as_str).unwrap_or("");
-    let kind = end.trim_start_matches("999=").to_ascii_lowercase();
-    if kind.contains("echo") || kind.contains("test") {
-        return Ok(Request::Echo);
-    }
-    let get = |tag: &str| {
-        lines
-            .iter()
-            .find_map(|l| l.strip_prefix(tag).and_then(|r| r.strip_prefix('=')))
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-    };
-    let time = get("120").ok_or_else(|| Error::Invalid("register sent no sale time (120)".into()))?;
-    let dat_trzby = NaiveDateTime::parse_from_str(time, "%Y-%m-%dT%H:%M:%S")
-        .or_else(|_| NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M:%S"))
-        .map_err(|_| Error::Invalid(format!("bad sale time '{time}'")))?;
-    let total = get("150").ok_or_else(|| Error::Invalid("register sent no total (150)".into()))?;
-    let celk_trzba: Amount = total.replace(' ', "").parse()?;
-    let porad_cis = get("155")
-        .ok_or_else(|| Error::Invalid("register sent no receipt number (155)".into()))?
-        .to_string();
-    Ok(Request::Sale(RegisterSale {
-        porad_cis,
-        dat_trzby,
-        celk_trzba,
-        id_pokl: None,
-        urceno_cerp_zuct: None,
-        cerp_zuct: None,
-    }))
-}
-
-/// Result of the echo test (P-mode 6000 + TYPE), printed on the echo slip.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EchoReply {
-    /// 0 = everything works ("Echo OK").
-    pub status: i32,
-    /// Up to 9 lines printed when status ≠ 0.
-    pub text: Vec<String>,
-}
-
-/// Fixed values the register prints on the echo slip and receipts.
-#[derive(Debug, Clone)]
-pub struct BoxInfo {
-    /// Tag 000, printed after "Release:".
-    pub release: String,
-    /// Tag 005 (DIČ).
-    pub eic: String,
-    /// Evidence unit (premises) number: tag 004, printed after "Provozovna:".
-    pub unit: String,
-    /// Tag 007, printed on the receipt as "DIC POV:" (DIČ of the delegating
-    /// taxpayer, `eic_poverujiciho`). Sent only when configured.
-    pub delegating: Option<String>,
-}
-
-/// Splits a text into at most 9 register lines of 39 characters
-/// (tags 010..018 for errors, 110..118 for warnings).
-fn text_lines(text: &str, first_tag: u32) -> Vec<String> {
-    let chars: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
-    chars
-        .chunks(39)
-        .take(9)
-        .enumerate()
-        .map(|(i, c)| format!("{:03}={}", first_tag as usize + i, c.iter().collect::<String>()))
-        .collect()
-}
-
-fn error_lines(text: &str) -> Vec<String> {
-    text_lines(text, 10)
-}
-
-/// Tag 101 code for openeet's own warnings (EET's use their kod_varov 1..7).
-/// The register shows the 110..118 text on the display, completes the sale and
-/// marks the receipt (tested on the real register 2026-12-10).
-pub const WARNING_OFFLINE: i32 = 90;
-
-/// Reply lines for a sale outcome. `warning` is shown to the cashier without
-/// blocking the sale (only when the sale itself succeeds, status 0).
-pub fn reply_for(outcome: &Outcome, info: &BoxInfo, warning: Option<&str>) -> Vec<String> {
-    let mut r = vec![format!("000={}", info.release)];
-    match outcome {
-        Outcome::Confirmed { pok, .. } => {
-            r.push("001=0".into());
-            r.push(format!("002={pok}"));
-            r.push(format!("006={BKP_FILLER}"));
-            r.push(format!("004={}", info.unit));
-        }
-        Outcome::Queued { reason } => {
-            // Status 0 with empty FIK = "offline receipt" for the
-            // register; openeet resends it within 48 h by itself.
-            log::info!("quorion: telling the register the sale is offline ({reason})");
-            r.push("001=0".into());
-            r.push("002=".into());
-            r.push(format!("006={BKP_FILLER}"));
-            r.push(format!("004={}", info.unit));
-        }
-        Outcome::Rejected { code, text } => {
-            r.push(format!("001={STATUS_SERVER_ERROR}"));
-            r.extend(error_lines(&format!("EET chyba {code}: {text}")));
-        }
-        Outcome::Invalid { text } => {
-            r.push(format!("001={STATUS_SERVER_ERROR}"));
-            r.extend(error_lines(&format!("Chybna data: {text}")));
-        }
-    }
-    // Non-blocking warnings (tag 101 + text in 110..118): EET's own warnings on
-    // a confirmed sale, then openeet's offline warning.
-    let mut code = None;
-    let mut texts = Vec::new();
-    if let Outcome::Confirmed { warnings, .. } = outcome {
-        for w in warnings {
-            code.get_or_insert(w.code);
-            let t = if w.text.trim().is_empty() {
-                crate::response::warning_code_meaning(w.code)
-            } else {
-                w.text.trim()
-            };
-            texts.push(format!("EET varovani {}: {t}", w.code));
-        }
-    }
-    if let Some(w) = warning
-        && matches!(outcome, Outcome::Confirmed { .. } | Outcome::Queued { .. })
-    {
-        code.get_or_insert(WARNING_OFFLINE);
-        texts.push(w.to_string());
-    }
-    if let Some(c) = code {
-        r.push(format!("101={c}"));
-        r.extend(text_lines(&texts.join(" | "), 110));
-    }
-    r.push(format!("005={}", info.eic));
-    if let Some(d) = &info.delegating {
-        r.push(format!("007={d}"));
-    }
-    r.push("999=".into());
-    r
-}
-
-/// Echo slip result from the verification-mode message (P-mode 6000 + TYPE).
-/// EET warnings (e.g. DIČ does not match the certificate) make the echo fail
-/// with the warning code and text, so a setup problem shows up at once.
-pub fn echo_for(res: Result<Check>) -> EchoReply {
-    let warned = |warnings: &[crate::response::Warning]| match warnings.first() {
-        None => EchoReply { status: 0, text: vec![] },
-        Some(w) => EchoReply {
-            status: w.code,
-            text: warnings
-                .iter()
-                .map(|w| {
-                    let t = if w.text.trim().is_empty() {
-                        crate::response::warning_code_meaning(w.code)
-                    } else {
-                        w.text.trim()
-                    };
-                    format!("EET varovani {}: {t}", w.code)
-                })
-                .collect(),
-        },
-    };
-    match res {
-        Ok(Check::Valid { warnings }) => warned(&warnings),
-        Ok(Check::NoAnswer { reason }) => {
-            // Drop the URL, keep the cause (DNS, timeout, ...).
-            let cause = reason.rsplit_once("/v4: ").map(|(_, c)| c).unwrap_or(&reason);
-            EchoReply { status: 999, text: vec![format!("EET server nedostupny: {cause}")] }
-        }
-        Ok(Check::Rejected { code, text }) => {
-            EchoReply { status: STATUS_SERVER_ERROR, text: vec![format!("EET chyba {code}: {text}")] }
-        }
-        Ok(Check::Invalid { text }) => EchoReply { status: STATUS_NO_SETTINGS, text: vec![text] },
-        Err(e) => EchoReply { status: STATUS_SERVER_ERROR, text: vec![e.to_string()] },
-    }
-}
-
-/// Echo test from the register (P-mode 6000 + TYPE): checks the certificate and
-/// sends one message in verification mode, so "Echo OK" means the whole chain works.
-pub fn echo_check(svc: &crate::service::EetService) -> EchoReply {
-    if let Ok(d) = svc.cert().days_left()
-        && d < 0
-    {
-        return EchoReply { status: STATUS_CERT_EXPIRED, text: vec!["Certifikat vyprsel".into()] };
-    }
-    let sale = RegisterSale {
-        porad_cis: format!("ECHO{}", chrono::Utc::now().timestamp()),
-        dat_trzby: chrono::Utc::now().with_timezone(&chrono_tz::Europe::Prague).naive_local(),
-        celk_trzba: Amount::from_halere(100).expect("1.00 is a valid amount"),
-        id_pokl: None,
-        urceno_cerp_zuct: None,
-        cerp_zuct: None,
-    };
-    echo_for(svc.verify(&sale))
-}
-
-pub fn echo_lines(e: &EchoReply, info: &BoxInfo) -> Vec<String> {
-    let mut r = vec![format!("000={}", info.release), format!("001={}", e.status)];
-    if e.status != 0 {
-        r.extend(error_lines(&e.text.join(" ")));
-    }
-    r.push(format!("005={}", info.eic));
-    if let Some(d) = &info.delegating {
-        r.push(format!("007={d}"));
-    }
-    r.push("999=".into());
-    r
-}
-
 /// The register link over a serial device (USB CDC or RS232).
 ///
 /// `P` must return `ErrorKind::TimedOut` / `WouldBlock` (or 0 bytes) when no
 /// byte arrives within its read timeout; serial ports opened by
 /// [`open_serial`] do.
 pub struct QuorionLink<P: Read + Write> {
-    /// None after [`QuorionLink::close_port`]: the device file is released, so
-    /// a replugged USB register gets the same /dev/ttyACM number again.
+    /// None while disconnected: the device file is released, so a replugged
+    /// USB register gets the same /dev/ttyACM number again.
     port: Option<P>,
     dec: Decoder,
     info: BoxInfo,
-    echo: Box<dyn FnMut() -> EchoReply + Send>,
-    warning: Option<Box<dyn FnMut() -> Option<String> + Send>>,
-    /// Sale time source: the RPi clock (the register clock
-    /// drifts). `None` = keep the register's time (tests).
+    /// Sale time source: the RPi clock, because the register's drifts.
+    /// `None` = keep the register's time (tests).
     /// Returns None while the RPi clock is not synchronised yet.
     clock: Option<fn() -> Option<NaiveDateTime>>,
 }
@@ -406,19 +48,12 @@ pub fn prague_now() -> Option<NaiveDateTime> {
 }
 
 impl<P: Read + Write> QuorionLink<P> {
-    pub fn new(port: P, info: BoxInfo, echo: Box<dyn FnMut() -> EchoReply + Send>) -> Self {
-        QuorionLink {
-            port: Some(port),
-            dec: Decoder::default(),
-            info,
-            echo,
-            warning: None,
-            clock: Some(prague_now),
-        }
+    /// A link without a port; [`QuorionLink::set_port`] connects it.
+    pub fn new(info: BoxInfo) -> Self {
+        QuorionLink { port: None, dec: Decoder::default(), info, clock: Some(prague_now) }
     }
 
-    /// Puts a freshly reopened port in place (after USB unplug or a link
-    /// error).
+    /// Puts a freshly opened port in place.
     pub fn set_port(&mut self, port: P) {
         self.port = Some(port);
         self.dec = Decoder::default();
@@ -441,13 +76,6 @@ impl<P: Read + Write> QuorionLink<P> {
     /// Use the register's own sale time (tag 120) instead of the RPi clock.
     pub fn with_register_time(mut self) -> Self {
         self.clock = None;
-        self
-    }
-
-    /// Asked after every sale: a text here is shown to the cashier as a
-    /// non-blocking warning (e.g. "offline for more than an hour").
-    pub fn with_warning(mut self, f: Box<dyn FnMut() -> Option<String> + Send>) -> Self {
-        self.warning = Some(f);
         self
     }
 
@@ -544,12 +172,12 @@ impl<P: Read + Write> QuorionLink<P> {
 }
 
 impl<P: Read + Write> RegisterLink for QuorionLink<P> {
-    fn next_sale(&mut self) -> Result<Option<RegisterSale>> {
+    fn next(&mut self) -> Result<Option<Event>> {
         loop {
             let lines = self.read_request()?;
             log::info!("quorion: request {}", lines.join(" | "));
             match parse_request(&lines) {
-                Ok(Request::Sale(mut s)) => {
+                Ok(Event::Sale(mut s)) => {
                     let t = match self.clock {
                         None => s.dat_trzby,
                         Some(c) => c().unwrap_or_else(|| {
@@ -561,13 +189,9 @@ impl<P: Read + Write> RegisterLink for QuorionLink<P> {
                         log::info!("quorion: sale time {} (register said {})", t, s.dat_trzby);
                         s.dat_trzby = t;
                     }
-                    return Ok(Some(s));
+                    return Ok(Some(Event::Sale(s)));
                 }
-                Ok(Request::Echo) => {
-                    let e = (self.echo)();
-                    let reply = echo_lines(&e, &self.info);
-                    self.send_lines(&reply)?;
-                }
+                Ok(Event::Echo) => return Ok(Some(Event::Echo)),
                 Err(e) => {
                     log::error!("quorion: cannot use request: {e}");
                     let reply = reply_for(&Outcome::Invalid { text: e.to_string() }, &self.info, None);
@@ -577,10 +201,12 @@ impl<P: Read + Write> RegisterLink for QuorionLink<P> {
         }
     }
 
-    fn report(&mut self, _sale: &RegisterSale, outcome: &Outcome) -> Result<()> {
-        let warning = self.warning.as_mut().and_then(|f| f());
-        let reply = reply_for(outcome, &self.info, warning.as_deref());
-        self.send_lines(&reply)
+    fn report(&mut self, _: &RegisterSale, outcome: &Outcome, warning: Option<&CashierWarning>) -> Result<()> {
+        self.send_lines(&reply_for(outcome, &self.info, warning))
+    }
+
+    fn report_check(&mut self, check: &Result<Check>) -> Result<()> {
+        self.send_lines(&echo_lines(&echo_for(check), &self.info))
     }
 }
 
@@ -635,144 +261,15 @@ pub fn open_serial(device: &str, baud: u32) -> Result<Box<dyn serialport::Serial
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Amount;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
-    #[test]
-    fn crc_known_value() {
-        // CRC-16/MODBUS check value for "123456789".
-        assert_eq!(crc16_modbus(b"123456789"), 0x4B37);
-    }
-
-    #[test]
-    fn frame_roundtrip_with_dle() {
-        let p = b"155=1\x10x";
-        let f = build_frame(p);
-        let mut d = Decoder::default();
-        let out: Vec<_> = f.iter().filter_map(|&b| d.push(b)).collect();
-        assert_eq!(out, vec![p.to_vec()]);
-    }
-
-    #[test]
-    fn bad_crc_dropped() {
-        let mut f = build_frame(b"001=0");
-        let n = f.len();
-        f[n - 1] ^= 1;
-        let mut d = Decoder::default();
-        assert!(f.iter().all(|&b| d.push(b).is_none()));
-    }
-
-    #[test]
-    fn line_noise_does_not_grow_memory() {
-        let mut d = Decoder::default();
-        for i in 0..100_000u32 {
-            assert!(d.push((i % 200) as u8 + 0x20).is_none());
+    fn next_sale<P: Read + Write>(link: &mut QuorionLink<P>) -> RegisterSale {
+        match link.next().unwrap() {
+            Some(Event::Sale(s)) => s,
+            e => panic!("expected a sale, got {e:?}"),
         }
-        assert!(d.buf.len() <= MAX_FRAME);
-        // A good frame after the noise still comes through.
-        let p = b"999=";
-        let out: Vec<_> = build_frame(p).iter().filter_map(|&b| d.push(b)).collect();
-        assert_eq!(out, vec![p.to_vec()]);
-    }
-
-    fn lines(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn parse_sale_request() {
-        let r = parse_request(&lines(&[
-            "000=V1.00",
-            "100=V1.10",
-            "120=2027-01-09T10:15:00",
-            "121=100.00;21.00;21.00",
-            "150=121.00",
-            "155=2224",
-            "159=1234567890",
-            "999=V1.10 receipt",
-        ]))
-        .unwrap();
-        let Request::Sale(s) = r else { panic!() };
-        assert_eq!(s.porad_cis, "2224");
-        assert_eq!(s.celk_trzba.halere(), 12100);
-        assert_eq!(s.dat_trzby.to_string(), "2027-01-09 10:15:00");
-    }
-
-    /// First real sale from a QMP 2000 (H4191024CZ, USB), 2026-12-10.
-    #[test]
-    fn parse_real_register_sale() {
-        let r = parse_request(&lines(&[
-            "000=V1.00",
-            "100=V1.10",
-            "120=2026-12-10T17:28:35",
-            "121=21.00;121.49;25.51",
-            "122=12.00;109.82;13.18",
-            "150=270.00",
-            "154=L0001",
-            "155=136942",
-            "159=01234567",
-            "161=2026-12-10T17:28:35",
-            "999=receipt",
-        ]))
-        .unwrap();
-        let Request::Sale(s) = r else { panic!() };
-        assert_eq!(s.porad_cis, "136942");
-        assert_eq!(s.celk_trzba.halere(), 27000);
-        assert_eq!(s.dat_trzby.to_string(), "2026-12-10 17:28:35");
-        assert_eq!(parse_request(&lines(&["000=V1.00", "100=V1.10", "159=01234567", "999=echo"])).unwrap(), Request::Echo);
-        // Storno of that sale, next receipt number.
-        let r = parse_request(&lines(&[
-            "000=V1.00",
-            "100=V1.10",
-            "120=2026-12-10T17:30:40",
-            "121=21.00;-121.49;-25.51",
-            "122=12.00;-109.82;-13.18",
-            "150=-270.00",
-            "154=L0001",
-            "155=136943",
-            "159=01234567",
-            "161=2026-12-10T17:30:40",
-            "999=receipt",
-        ]))
-        .unwrap();
-        let Request::Sale(s) = r else { panic!() };
-        assert_eq!(s.porad_cis, "136943");
-        assert_eq!(s.celk_trzba.halere(), -27000);
-    }
-
-    #[test]
-    fn parse_storno_and_echo() {
-        let r = parse_request(&lines(&["120=2027-01-09T10:15:00", "150=-12,50", "155=7", "999= offline"])).unwrap();
-        let Request::Sale(s) = r else { panic!() };
-        assert_eq!(s.celk_trzba.halere(), -1250);
-        assert_eq!(parse_request(&lines(&["000=V1.00", "999=V1.10 echo"])).unwrap(), Request::Echo);
-        assert!(parse_request(&lines(&["150=1", "999= receipt"])).is_err());
-    }
-
-    #[test]
-    fn reply_shapes() {
-        let info = BoxInfo { release: "openeet".into(), eic: "CZ00000019".into(), unit: "11".into(), delegating: None };
-        let pok = "b3a09b52-7c87-4014-8496-4c7a53cf9e64-ff";
-        let r = reply_for(&Outcome::Confirmed { pok: pok.into(), test: true, warnings: vec![] }, &info, None);
-        assert!(r.contains(&format!("002={pok}")));
-        assert_eq!(r.last().unwrap(), "999=");
-        assert_eq!(pok.len(), 39);
-        assert!(!r.iter().any(|l| l.starts_with("101=")));
-        let r = reply_for(&Outcome::Rejected { code: 4, text: "x".repeat(100) }, &info, Some("w"));
-        assert!(r.contains(&"001=997".to_string()));
-        assert!(r.iter().filter(|l| l.starts_with("01")).all(|l| l.len() <= 43));
-        // A warning never goes with an error (the sale is blocked anyway).
-        assert!(!r.iter().any(|l| l.starts_with("101=")));
-        let r = reply_for(&Outcome::Queued { reason: "offline".into() }, &info, Some(&"EET ".repeat(15)));
-        assert!(r.contains(&format!("101={WARNING_OFFLINE}")));
-        assert!(r.contains(&"110=EET EET EET EET EET EET EET EET EET EET".chars().take(43).collect::<String>()));
-        assert!(r.iter().any(|l| l.starts_with("111=")));
-    }
-
-    #[test]
-    fn cp1250_czech() {
-        assert_eq!(encode_cp1250("Žluťoučký"), b"\x8Elu\x9Dou\xE8k\xFD");
-        assert_eq!(decode_cp1250(b"\x8Elu\x9Dou\xE8k\xFD"), "Žluťoučký");
     }
 
     /// Fake serial port: scripted input, records output, answers our reply
@@ -833,19 +330,18 @@ mod tests {
         };
         let out = port.output.clone();
         let info = BoxInfo { release: "openeet test".into(), eic: "CZ00000019".into(), unit: "11".into(), delegating: None };
-        let mut link = QuorionLink::new(
-            port,
-            info,
-            Box::new(|| EchoReply { status: 0, text: vec![] }),
-        );
+        let mut link = QuorionLink::new(info);
+        link.set_port(port);
         link.clock = Some(|| Some(NaiveDateTime::parse_from_str("2026-12-11 07:00:00", "%Y-%m-%d %H:%M:%S").unwrap()));
-        let sale = link.next_sale().unwrap().unwrap();
+        assert_eq!(link.next().unwrap(), Some(Event::Echo));
+        link.report_check(&Ok(Check::Valid { warnings: vec![] })).unwrap();
+        let sale = next_sale(&mut link);
         assert_eq!(sale.porad_cis, "12");
         assert_eq!(sale.celk_trzba.halere(), 8160);
         // RPi clock, not the register's 120 value.
         assert_eq!(sale.dat_trzby.to_string(), "2026-12-11 07:00:00");
         let pok = "b3a09b52-7c87-4014-8496-4c7a53cf9e64-ff".to_string();
-        link.report(&sale, &Outcome::Confirmed { pok: pok.clone(), test: true, warnings: vec![] }).unwrap();
+        link.report(&sale, &Outcome::Confirmed { pok: pok.clone(), test: true, warnings: vec![] }, None).unwrap();
 
         let sent = frames(&out.lock().unwrap());
         // Echo reply, then the sale reply.
@@ -891,20 +387,16 @@ mod tests {
         };
         let dropped = Arc::new(Mutex::new(false));
         let info = BoxInfo { release: "t".into(), eic: "CZ00000019".into(), unit: "11".into(), delegating: None };
-        let mut link = QuorionLink::new(
-            Tracked(fake(&[]), dropped.clone()),
-            info,
-            Box::new(|| EchoReply { status: 0, text: vec![] }),
-        )
-        .with_register_time();
+        let mut link = QuorionLink::new(info).with_register_time();
+        link.set_port(Tracked(fake(&[]), dropped.clone()));
         link.close_port();
         assert!(*dropped.lock().unwrap(), "old port must be released before reopening");
-        assert!(link.next_sale().is_err());
+        assert!(link.next().is_err());
         link.set_port(Tracked(
             fake(&["120=2026-12-12T12:51:00", "150=10.00", "155=7", "999=receipt"]),
             Arc::new(Mutex::new(false)),
         ));
-        assert_eq!(link.next_sale().unwrap().unwrap().porad_cis, "7");
+        assert_eq!(next_sale(&mut link).porad_cis, "7");
     }
 
     #[test]
@@ -981,7 +473,9 @@ mod tests {
 
     fn link_on(reg: &Register) -> QuorionLink<Register> {
         let info = BoxInfo { release: "t".into(), eic: "CZ00000019".into(), unit: "11".into(), delegating: None };
-        QuorionLink::new(reg.clone(), info, Box::new(|| EchoReply { status: 0, text: vec![] })).with_register_time()
+        let mut link = QuorionLink::new(info).with_register_time();
+        link.set_port(reg.clone());
+        link
     }
 
     fn confirmed() -> Outcome {
@@ -1003,7 +497,7 @@ mod tests {
             urceno_cerp_zuct: None,
             cerp_zuct: None,
         };
-        link.report(&sale, &confirmed()).unwrap();
+        link.report(&sale, &confirmed(), None).unwrap();
         let sent = reg.replies();
         let full = reply_for(&confirmed(), &link.info, None);
         assert_eq!(sent[..2], [full[0].clone(), full[0].clone()]);
@@ -1027,14 +521,14 @@ mod tests {
             cerp_zuct: None,
         };
         let start = Instant::now();
-        link.report(&sale, &confirmed()).unwrap();
+        link.report(&sale, &confirmed(), None).unwrap();
         assert!(start.elapsed() < ACK_TIMEOUT * (SEND_TRIES as u32 + 2));
         let sent = reg.replies();
         assert_eq!(sent.len(), 1 + SEND_TRIES, "{sent:?}");
         assert!(sent[1..].iter().all(|l| l == "001=0"), "{sent:?}");
         // The next request is served normally.
         reg.send(&["120=2026-12-15T10:01:00", "150=5.00", "155=2", "999=receipt"]);
-        assert_eq!(link.next_sale().unwrap().unwrap().porad_cis, "2");
+        assert_eq!(next_sale(&mut link).porad_cis, "2");
     }
 
     /// A request that stops before its 999 line (register reset mid-way) is
@@ -1045,7 +539,7 @@ mod tests {
         reg.send(&["120=2026-12-15T10:00:00", "150=99.00"]);
         reg.pause();
         reg.send(&["120=2026-12-15T10:02:00", "150=5.00", "155=3", "999=receipt"]);
-        let s = link_on(&reg).next_sale().unwrap().unwrap();
+        let s = next_sale(&mut link_on(&reg));
         assert_eq!(s.porad_cis, "3");
         assert_eq!(s.celk_trzba.halere(), 500);
         assert!(reg.replies().is_empty(), "nothing answered to the cut-off request");
@@ -1058,7 +552,7 @@ mod tests {
         let reg = Register::default();
         reg.send(&["120=2026-12-15T10:00:00", "150=5.00", "999=receipt"]);
         reg.send(&["120=2026-12-15T10:02:00", "150=5.00", "155=4", "999=receipt"]);
-        let s = link_on(&reg).next_sale().unwrap().unwrap();
+        let s = next_sale(&mut link_on(&reg));
         assert_eq!(s.porad_cis, "4");
         let sent = reg.replies();
         assert_eq!(sent[1], "001=997");
@@ -1071,7 +565,7 @@ mod tests {
     fn repeated_line_is_used_once() {
         let reg = Register::default();
         reg.send(&["120=2026-12-15T10:00:00", "121=21.00;100.00;21.00", "121=21.00;100.00;21.00", "150=121.00", "155=5", "155=5", "999=receipt"]);
-        let s = link_on(&reg).next_sale().unwrap().unwrap();
+        let s = next_sale(&mut link_on(&reg));
         assert_eq!(s.porad_cis, "5");
         assert_eq!(s.celk_trzba.halere(), 12100);
     }
@@ -1099,10 +593,10 @@ mod tests {
         assert_eq!(dev, path);
         let box_side = std::thread::spawn(move || {
             let info = BoxInfo { release: "t".into(), eic: "CZ00000019".into(), unit: "11".into(), delegating: None };
-            let mut link =
-                QuorionLink::new(port, info, Box::new(|| EchoReply { status: 0, text: vec![] })).with_register_time();
-            let sale = link.next_sale().unwrap().unwrap();
-            link.report(&sale, &confirmed()).unwrap();
+            let mut link = QuorionLink::new(info).with_register_time();
+            link.set_port(port);
+            let sale = next_sale(&mut link);
+            link.report(&sale, &confirmed(), None).unwrap();
             sale
         });
 

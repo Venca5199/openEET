@@ -9,7 +9,7 @@ use openeet::cert::CashierCert;
 use openeet::client::{PostResult, Transport};
 use openeet::model::{RegisterIdentity, RegisterSale};
 use openeet::quorion::{BoxInfo, WARNING_OFFLINE, echo_for, reply_for};
-use openeet::service::{EetService, Outcome};
+use openeet::service::{CashierWarning, EetService, Outcome};
 use openeet::spool::{Spool, State};
 
 const POK: &str = "0a1b2c3d-1111-4222-8333-444455556666-ff";
@@ -216,16 +216,17 @@ fn invalid_register_data_blocks() {
 /// Offline warning together with an EET warning: one 101 code (EET's), both texts.
 #[test]
 fn offline_warning_and_eet_warning_together() {
+    let offline = CashierWarning::Offline { count: 2, oldest: chrono::Duration::hours(3) };
     let o = Outcome::Confirmed {
         pok: POK.into(),
         test: true,
         warnings: vec![openeet::response::Warning { code: 1, text: "DIC nesouhlasi".into() }],
     };
-    let l = reply_for(&o, &info(), Some("EET OFFLINE: 2 neodeslanych"));
+    let l = reply_for(&o, &info(), Some(&offline));
     assert!(has(&l, "101=1"));
     let t = text(&l, 110);
     assert!(t.contains("EET varovani 1: DIC nesouhlasi") && t.contains("EET OFFLINE"), "{t}");
-    let l = reply_for(&Outcome::Queued { reason: "x".into() }, &info(), Some("EET OFFLINE: 2 neodeslanych"));
+    let l = reply_for(&Outcome::Queued { reason: "x".into() }, &info(), Some(&offline));
     assert!(has(&l, &format!("101={WARNING_OFFLINE}")));
 }
 
@@ -274,7 +275,7 @@ fn error_with_warnings_is_blocked() {
 /// Echo test (verification mode) for every kind of answer.
 #[test]
 fn echo_for_every_answer() {
-    let echo = |answer: PostResult| echo_for(service(vec![answer]).verify(&sale("ECHO")));
+    let echo = |answer: PostResult| echo_for(&service(vec![answer]).verify(&sale("ECHO")));
     let ok = echo(odpoved(r#"<Chyba kod="0">Datovou zpravu v overovacim modu se podarilo zpracovat</Chyba>"#));
     assert_eq!((ok.status, ok.text.len()), (0, 0));
     let w = echo(odpoved(r#"<Chyba kod="0">OK</Chyba><Varovani kod_varov="1"/>"#));

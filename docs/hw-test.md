@@ -88,7 +88,7 @@ Sledujte:
 - co vytiskne u řádku BKP (posíláme samé nuly),
 - jak se zachová při offline odpovědi (T5): dokončí prodej, nebo hlásí chybu,
 - jestli částka a číslo účtenky v logu odpovídají účtence.
-Když se něco liší, upraví se odpověď v `src/quorion.rs` (funkce `reply_for`).
+Když se něco liší, upraví se odpověď v `src/quorion/messages.rs` (funkce `reply_for`).
 
 ## 6. Instalace jako služba a test výpadku
 
