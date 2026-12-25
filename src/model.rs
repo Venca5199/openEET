@@ -113,8 +113,7 @@ pub struct SaleData {
     pub id_jednotky: u32,
     pub id_pokl: String,
     pub porad_cis: String,
-    /// Already formatted as `YYYY-MM-DDThh:mm:ss±hh:mm`.
-    pub dat_trzby: String,
+    pub dat_trzby: DateTime<FixedOffset>,
     pub celk_trzba: Amount,
     pub urceno_cerp_zuct: Option<Amount>,
     pub cerp_zuct: Option<Amount>,
@@ -122,7 +121,6 @@ pub struct SaleData {
 
 impl SaleData {
     pub fn new(identity: &RegisterIdentity, sale: &RegisterSale) -> Result<Self> {
-        let dat_trzby = format_datetime(&prague_time(sale.dat_trzby)?);
         let data = SaleData {
             eic_popl: identity.eic_popl.clone(),
             eic_poverujiciho: identity.eic_poverujiciho.clone(),
@@ -130,7 +128,7 @@ impl SaleData {
             id_jednotky: identity.id_jednotky,
             id_pokl: sale.id_pokl.clone().unwrap_or_else(|| identity.id_pokl.clone()),
             porad_cis: sale.porad_cis.clone(),
-            dat_trzby,
+            dat_trzby: prague_time(sale.dat_trzby)?,
             celk_trzba: sale.celk_trzba,
             urceno_cerp_zuct: sale.urceno_cerp_zuct,
             cerp_zuct: sale.cerp_zuct,

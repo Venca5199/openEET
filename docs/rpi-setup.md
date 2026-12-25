@@ -33,7 +33,8 @@ při úpravě nastavení nebo když se tržbu nepodaří odeslat.
 - Zápis je atomický (dočasný soubor, `fsync`, přejmenování, `fsync` adresáře): po výpadku
   proudu je na disku buď stará, nebo nová verze, nikdy napůl zapsaný soubor.
 - Tržby, které server odmítl (např. špatný certifikát), se přesunou do `spool/rejected/`
-  a znovu se pošlou až po opravě příkazem `openeet requeue` (při zastavené službě: spool
+  a znovu se pošlou až po opravě: buď když je obsluha znovu zaplatí na pokladně, nebo příkazem
+  `openeet requeue`. Ten vynechá účtenky, které pokladna nedokončila (při zastavené službě: spool
   smí používat jen jeden openeet naráz, `retry` i `requeue` při běžící službě odmítnou).
 - Soubor tržby, který nejde přečíst, se přesune do `spool/corrupt/` a pokladna ukazuje
   varování, dokud ho někdo neprověří a nesmaže.

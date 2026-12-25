@@ -9,8 +9,8 @@ use openeet::cert::CashierCert;
 use openeet::client::HttpTransport;
 use openeet::config::Config;
 use openeet::message::{build_signed_request, new_header};
-use openeet::model::{Amount, RegisterSale, SaleData};
-use openeet::spool::{Spool, State};
+use openeet::model::{Amount, RegisterSale, SaleData, format_datetime};
+use openeet::spool::{Receipt, Spool, State};
 use openeet::quorion::{self, QuorionLink};
 use openeet::register::{LineLink, RegisterLink, format_outcome};
 use openeet::service::{EetService, Outcome};
@@ -50,7 +50,11 @@ enum Cmd {
     /// Resend all unconfirmed sales once.
     Retry,
     /// Put rejected sales back into the resend queue (after fixing the cause).
-    Requeue,
+    Requeue {
+        /// Receipt numbers to put back. Without them: all except receipts the
+        /// register blocked, because the cashier pays those again.
+        numbers: Vec<String>,
+    },
     /// Show certificate and the sales that are not confirmed yet.
     Status {
         #[arg(long, default_value_t = 20)]
@@ -170,7 +174,7 @@ fn real_main() -> Result<()> {
             }
             // The register link never ends the program: if the port is missing
             // (register off, USB unplugged) or breaks, keep resending in the
-            // background and reopen the port, keeping the remembered sale times.
+            // background and reopen the port.
             let info = quorion::BoxInfo {
                 release: format!("openeet {}", env!("CARGO_PKG_VERSION")),
                 eic: cfg.eic_popl.clone(),
@@ -241,12 +245,24 @@ fn real_main() -> Result<()> {
             println!("{ok} confirmed, {wait} still waiting, {bad} rejected");
             Ok(())
         }
-        Cmd::Requeue => {
+        Cmd::Requeue { numbers } => {
             let mut s = Spool::open(&cfg.spool_dir);
             if let Some(why) = s.broken() {
                 return Err(openeet::Error::Config(format!("spool {why}")));
             }
-            println!("{} sale(s) put back into the queue", s.requeue_rejected()?);
+            println!("{} sale(s) put back into the queue", s.requeue_rejected(&numbers)?);
+            let left: Vec<_> = s
+                .entries()
+                .filter(|(_, e)| e.state == State::Rejected)
+                .map(|(_, e)| format!("{} ({})", e.data.porad_cis, e.data.celk_trzba))
+                .collect();
+            if !left.is_empty() {
+                println!(
+                    "left out: {}. The register blocked these receipts, pay them again there; \
+                     to send one anyway, name its number: openeet requeue <number>",
+                    left.join(", ")
+                );
+            }
             Ok(())
         }
         Cmd::Status { last } => {
@@ -288,12 +304,13 @@ fn real_main() -> Result<()> {
             );
             for (_, e) in s.entries().take(last as usize) {
                 println!(
-                    "{:<9} {}  {:>12}  #{}  tries {}  {}",
+                    "{:<9} {}  {:>12}  #{}  tries {}{}  {}",
                     format!("{:?}", e.state),
-                    e.data.dat_trzby,
+                    format_datetime(&e.data.dat_trzby),
                     e.data.celk_trzba.to_string(),
                     e.data.porad_cis,
                     e.attempts,
+                    if e.receipt == Receipt::Open { "  receipt not issued" } else { "" },
                     e.last_error.clone().unwrap_or_default()
                 );
             }

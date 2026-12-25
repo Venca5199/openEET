@@ -26,7 +26,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
-use crate::model::SaleData;
+use crate::model::{SaleData, format_datetime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -37,12 +37,27 @@ pub enum State {
     Rejected,
 }
 
+/// What the register was last told about the receipt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Receipt {
+    /// Not told yet, or told to block it (997): the account is still open and
+    /// the cashier pays it again. The register will repeat this sale.
+    Open,
+    /// Allowed to finish without a POK: the receipt is printed, only openeet
+    /// can still deliver the sale. Also assumed for files from older versions.
+    #[default]
+    Issued,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub data: SaleData,
     pub state: State,
     /// Send attempts so far (the first one has `prvni_zaslani=true`).
     pub attempts: u32,
+    #[serde(default)]
+    pub receipt: Receipt,
     pub last_error_code: Option<i32>,
     pub last_error: Option<String>,
 }
@@ -92,12 +107,29 @@ fn in_ram(_dir: &Path) -> Option<&'static str> {
     None
 }
 
-/// Unique key of a sale: same unit, register, receipt number and time.
+/// Name of a sale's file. The taxpayer and unit are left out, so the file stays
+/// the same when they are corrected in the settings and the sale is paid again.
 pub fn sale_key(d: &SaleData) -> String {
     use openssl::hash::{MessageDigest, hash};
-    let s = format!("{}|{}|{}|{}|{}", d.eic_popl, d.id_jednotky, d.id_pokl, d.porad_cis, d.dat_trzby);
+    let s = format!("{}|{}|{}|{}", d.id_pokl, d.porad_cis, d.celk_trzba, format_datetime(&d.dat_trzby));
     let h = hash(MessageDigest::sha256(), s.as_bytes()).expect("sha256");
     h[..12].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// How far apart two reports of a finished receipt may be to still be one
+/// sale. Longer would be risky if the register's receipt counter is reset.
+const REPEAT_WINDOW: chrono::Duration = chrono::Duration::hours(6);
+
+/// Is `new` the register reporting the sale `old` again?
+///
+/// The sale time is not part of the answer, because it is taken when the
+/// report arrives and so differs each time. An open receipt is repeated until
+/// it is paid, however long that takes.
+pub fn is_repeat(old: &SaleData, receipt: Receipt, new: &SaleData) -> bool {
+    old.id_pokl == new.id_pokl
+        && old.porad_cis == new.porad_cis
+        && old.celk_trzba == new.celk_trzba
+        && (receipt == Receipt::Open || (new.dat_trzby - old.dat_trzby).abs() <= REPEAT_WINDOW)
 }
 
 impl Spool {
@@ -165,7 +197,16 @@ impl Spool {
                 }) {
                     Ok(mut e) => {
                         e.state = state;
-                        s.entries.insert(sale_key(&e.data), e);
+                        let key = sale_key(&e.data);
+                        // Files from older versions are named differently.
+                        let named = p.with_file_name(format!("{key}.json"));
+                        if move_corrupt
+                            && p != named
+                            && let Err(err) = fs::rename(&p, &named)
+                        {
+                            log::error!("cannot rename {}: {err}", p.display());
+                        }
+                        s.entries.insert(key, e);
                     }
                     Err(e) => {
                         // Moved aside so it is not silently forgotten: the
@@ -253,11 +294,19 @@ impl Spool {
         self.entries.get(key)
     }
 
+    /// The stored sale that the register is reporting again, if there is one.
+    pub fn find_repeated(&self, new: &SaleData) -> Option<&Entry> {
+        self.entries
+            .values()
+            .filter(|e| is_repeat(&e.data, e.receipt, new))
+            .max_by_key(|e| e.data.dat_trzby)
+    }
+
     /// Unsent sales, oldest first (so the 48 h limit is met in order).
     pub fn pending_keys(&self) -> Vec<String> {
         let mut v: Vec<(&String, &Entry)> =
             self.entries.iter().filter(|(_, e)| e.state == State::Pending).collect();
-        v.sort_by(|a, b| a.1.data.dat_trzby.cmp(&b.1.data.dat_trzby));
+        v.sort_by_key(|(_, e)| e.data.dat_trzby);
         v.into_iter().map(|(k, _)| k.clone()).collect()
     }
 
@@ -326,16 +375,23 @@ impl Spool {
         Ok(())
     }
 
-    /// Moves all rejected sales back to pending.
-    pub fn requeue_rejected(&mut self) -> Result<usize> {
-        let rejected: Vec<Entry> = self
+    /// Moves rejected sales back to pending: those with the given receipt
+    /// numbers, or without numbers all whose receipt was issued. Open receipts
+    /// are left out, because the cashier pays them again on the register.
+    /// Returns how many were moved.
+    pub fn requeue_rejected(&mut self, numbers: &[String]) -> Result<usize> {
+        let chosen: Vec<Entry> = self
             .entries
             .values()
             .filter(|e| e.state == State::Rejected)
+            .filter(|e| match numbers {
+                [] => e.receipt == Receipt::Issued,
+                _ => numbers.contains(&e.data.porad_cis),
+            })
             .cloned()
             .collect();
-        let n = rejected.len();
-        for mut e in rejected {
+        let n = chosen.len();
+        for mut e in chosen {
             e.state = State::Pending;
             self.put(e)?;
         }
@@ -390,7 +446,7 @@ mod tests {
             id_jednotky: 11,
             id_pokl: "K1".into(),
             porad_cis: n.into(),
-            dat_trzby: "2026-12-07T10:00:00+01:00".into(),
+            dat_trzby: "2026-12-07T10:00:00+01:00".parse().unwrap(),
             celk_trzba: Amount::from_halere(12340).unwrap(),
             urceno_cerp_zuct: None,
             cerp_zuct: None,
@@ -398,7 +454,7 @@ mod tests {
     }
 
     fn entry(n: &str, state: State) -> Entry {
-        Entry { data: data(n), state, attempts: 1, last_error_code: None, last_error: None }
+        Entry { data: data(n), state, attempts: 1, receipt: Receipt::Issued, last_error_code: None, last_error: None }
     }
 
     #[test]
@@ -417,7 +473,7 @@ mod tests {
         assert_eq!(s.get(&k1).unwrap().data, data("1"));
 
         s.remove(&k1).unwrap();
-        assert_eq!(s.requeue_rejected().unwrap(), 1);
+        assert_eq!(s.requeue_rejected(&[]).unwrap(), 1);
         drop(s);
         let s = Spool::open(dir.path());
         assert_eq!(s.count(State::Pending), 1);

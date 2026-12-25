@@ -357,3 +357,164 @@ fn same_sale_is_never_sent_twice_at_once() {
     assert_eq!(svc.retry_pending().unwrap(), (0, 0, 0));
     assert_eq!(*posts.lock().unwrap(), 1);
 }
+
+fn sale_at(n: &str, amount: &str, time: &str) -> RegisterSale {
+    RegisterSale { dat_trzby: time.parse().unwrap(), ..sale(n, amount) }
+}
+
+/// `dat_trzby` of every message sent, in order.
+fn sent_times(s: &Script) -> Vec<String> {
+    let sent = s.sent.lock().unwrap();
+    sent.iter().map(|x| x.split(" dat_trzby=\"").nth(1).unwrap()[..19].to_string()).collect()
+}
+
+/// EET rejects a receipt, the cause is fixed, openeet restarts and the cashier
+/// pays the receipt again. The register reports it with a new time, but for EET
+/// it must stay one sale, also when `requeue` follows.
+#[test]
+fn receipt_paid_again_after_restart_is_one_sale() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Script::default();
+    s.replies.lock().unwrap().extend([err_reply(4), ok_reply(POK)]);
+    let svc = service_on_disk(&s, dir.path());
+    assert!(matches!(svc.record(&sale_at("500", "100", "2026-12-25T10:00:00")), Outcome::Rejected { .. }));
+    drop(svc);
+
+    let svc = service_on_disk(&s, dir.path());
+    // Two days later: an open receipt has no time limit.
+    assert!(matches!(svc.record(&sale_at("500", "100", "2026-12-27T10:03:00")), Outcome::Confirmed { .. }));
+    assert_eq!(sent_times(&s), ["2026-12-25T10:00:00", "2026-12-25T10:00:00"]);
+    drop(svc);
+
+    let mut spool = Spool::open(dir.path());
+    assert_eq!(spool.requeue_rejected(&[]).unwrap(), 0);
+    assert_eq!(spool.entries().count(), 0);
+}
+
+/// Power fails while a sale is being sent. After the start the background
+/// resend and the cashier both bring the same receipt.
+#[test]
+fn receipt_paid_again_after_power_cut_is_one_sale() {
+    // The "power cut": the process dies inside the send.
+    struct Dies;
+    impl Transport for Dies {
+        fn post(&self, _: &str) -> PostResult {
+            panic!("power cut")
+        }
+    }
+    for cashier_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = RegisterIdentity {
+            eic_popl: "CZ00000019".into(),
+            id_jednotky: 11,
+            id_pokl: "QMP2000".into(),
+            eic_poverujiciho: None,
+            povereni_vice_popl: false,
+        };
+        let svc = EetService::new(identity, test_cert(), Box::new(Dies), Spool::open(dir.path())).unwrap();
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            svc.record(&sale_at("500", "100", "2026-12-25T10:00:00"))
+        }));
+        assert!(died.is_err());
+        drop(svc);
+        assert_eq!(json_files(dir.path()), 1);
+
+        let s = Script::default();
+        s.replies.lock().unwrap().push(ok_reply(POK));
+        let svc = service_on_disk(&s, dir.path());
+        let again = sale_at("500", "100", "2026-12-25T10:03:00");
+        if cashier_first {
+            assert!(matches!(svc.record(&again), Outcome::Confirmed { .. }));
+            assert_eq!(svc.retry_pending().unwrap(), (0, 0, 0));
+        } else {
+            assert_eq!(svc.retry_pending().unwrap(), (1, 0, 0));
+            assert!(matches!(svc.record(&again), Outcome::Confirmed { .. }));
+        }
+        assert_eq!(sent_times(&s), ["2026-12-25T10:00:00"]);
+        assert!(s.sent.lock().unwrap()[0].contains("prvni_zaslani=\"false\""));
+    }
+}
+
+/// The settings were wrong (here the taxpayer's DIČ). After the fix the
+/// receipt must go out with the corrected data, not with what was stored.
+#[test]
+fn receipt_paid_again_uses_the_corrected_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Script::default();
+    s.replies.lock().unwrap().extend([err_reply(6), ok_reply(POK)]);
+    let with_eic = |eic: &str| {
+        let identity = RegisterIdentity {
+            eic_popl: eic.into(),
+            id_jednotky: 11,
+            id_pokl: "QMP2000".into(),
+            eic_poverujiciho: None,
+            povereni_vice_popl: false,
+        };
+        EetService::new(identity, test_cert(), Box::new(s.clone()), Spool::open(dir.path())).unwrap()
+    };
+    with_eic("CZ12345678").record(&sale_at("1", "10", "2026-12-25T10:00:00"));
+    with_eic("CZ00000019").record(&sale_at("1", "10", "2026-12-25T10:03:00"));
+    let sent = s.sent.lock().unwrap();
+    assert!(sent[0].contains("eic_popl=\"CZ12345678\""));
+    assert!(sent[1].contains("eic_popl=\"CZ00000019\""));
+    assert!(sent[1].contains("dat_trzby=\"2026-12-25T10:00:00+01:00\""));
+    assert_eq!(json_files(dir.path()) + json_files(&dir.path().join("rejected")), 0);
+}
+
+#[test]
+fn different_sales_are_never_taken_for_a_repeat() {
+    let s = Script::default();
+    s.replies.lock().unwrap().extend((0..4).map(|_| ok_reply(POK)));
+    let svc = service(&s);
+    for x in [
+        sale_at("1", "100", "2026-12-25T10:00:00"),
+        sale_at("1", "250", "2026-12-25T10:00:00"), // another amount
+        sale_at("2", "100", "2026-12-25T10:00:00"), // another receipt
+        sale_at("1", "100", "2026-12-26T10:00:00"), // the receipt counter was reset
+    ] {
+        assert!(matches!(svc.record(&x), Outcome::Confirmed { .. }));
+    }
+    assert_eq!(s.sent.lock().unwrap().len(), 4);
+}
+
+/// `requeue` resends what only openeet can still deliver: an issued receipt
+/// that EET rejected on a later resend. A receipt the register blocked is left
+/// out unless its number is given.
+#[test]
+fn requeue_leaves_out_receipts_the_register_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Script::default();
+    s.replies.lock().unwrap().extend([PostResult::NoAnswer("down".into()), err_reply(4), err_reply(4)]);
+    let svc = service_on_disk(&s, dir.path());
+    assert!(matches!(svc.record(&sale("1", "10")), Outcome::Queued { .. }));
+    assert_eq!(svc.retry_pending().unwrap(), (0, 0, 1));
+    assert!(matches!(svc.record(&sale("2", "20")), Outcome::Rejected { .. }));
+    drop(svc);
+
+    let mut spool = Spool::open(dir.path());
+    assert_eq!(spool.requeue_rejected(&[]).unwrap(), 1);
+    let left: Vec<_> = spool.entries().filter(|(_, e)| e.state == State::Rejected).collect();
+    assert_eq!(left[0].1.data.porad_cis, "2");
+    assert_eq!(spool.requeue_rejected(&["2".into()]).unwrap(), 1);
+    assert_eq!(spool.count(State::Pending), 2);
+}
+
+/// A sale file written by version 0.5.0 is delivered and then deleted.
+#[test]
+fn file_from_an_older_version_is_sent_and_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("0123456789abcdef01234567.json"),
+        r#"{"data":{"eic_popl":"CZ00000019","eic_poverujiciho":null,"povereni_vice_popl":false,"id_jednotky":11,
+            "id_pokl":"QMP2000","porad_cis":"7","dat_trzby":"2026-12-23T10:00:00+01:00","celk_trzba":12100,
+            "urceno_cerp_zuct":null,"cerp_zuct":null},
+            "state":"pending","attempts":2,"last_error_code":null,"last_error":"timeout"}"#,
+    )
+    .unwrap();
+    let s = Script::default();
+    s.replies.lock().unwrap().push(ok_reply(POK));
+    let svc = service_on_disk(&s, dir.path());
+    assert_eq!(svc.retry_pending().unwrap(), (1, 0, 0));
+    assert!(s.sent.lock().unwrap()[0].contains("dat_trzby=\"2026-12-23T10:00:00+01:00\" "));
+    assert_eq!(json_files(dir.path()), 0);
+}

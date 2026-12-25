@@ -55,19 +55,19 @@ fn certificate_loads() {
 fn body_matches_official_sample_layout() {
     let header = Header {
         uuid_zpravy: "03965780-6457-4842-bd80-5f9195c0b8c8".into(),
-        dat_odesl: "2026-07-01T09:02:18Z".into(),
+        dat_odesl: "2026-07-01T09:02:18Z".parse().unwrap(),
         prvni_zaslani: true,
         overeni: false,
     };
     let mut data = sample_data();
-    data.dat_trzby = "2026-07-01T09:02:18Z".into();
+    data.dat_trzby = "2026-07-01T09:02:18Z".parse().unwrap();
     let body = canonical_body("id-1", &header, &data);
     // Attribute order and values as in CZ00000019.eet.v4.req.xml (overeni="false" is omitted here).
     assert!(body.contains(
         "<v4:Hlavicka dat_odesl=\"2026-07-01T09:02:18Z\" prvni_zaslani=\"true\" uuid_zpravy=\"03965780-6457-4842-bd80-5f9195c0b8c8\"></v4:Hlavicka>"
     ));
     assert!(body.contains(
-        "<v4:Data celk_trzba=\"188580.00\" cerp_zuct=\"302.00\" dat_trzby=\"2026-07-01T09:02:18Z\" eic_popl=\"CZ00000019\" id_jednotky=\"303\" id_pokl=\"/5604/MA65\" porad_cis=\"00/2224/SO57\" urceno_cerp_zuct=\"25.00\"></v4:Data>"
+        "<v4:Data celk_trzba=\"188580.00\" cerp_zuct=\"302.00\" dat_trzby=\"2026-07-01T09:02:18+00:00\" eic_popl=\"CZ00000019\" id_jednotky=\"303\" id_pokl=\"/5604/MA65\" porad_cis=\"00/2224/SO57\" urceno_cerp_zuct=\"25.00\"></v4:Data>"
     ));
 }
 

@@ -17,7 +17,7 @@ use openssl::sign::Signer;
 
 use crate::cert::CashierCert;
 use crate::error::Result;
-use crate::model::SaleData;
+use crate::model::{SaleData, format_datetime};
 
 pub const NS_SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 pub const NS_EET: &str = "http://fs.gov.cz/eet/schema/v4";
@@ -96,7 +96,7 @@ pub fn canonical_body(body_id: &str, header: &Header, data: &SaleData) -> String
         ("id_jednotky", data.id_jednotky.to_string()),
         ("id_pokl", data.id_pokl.clone()),
         ("porad_cis", data.porad_cis.clone()),
-        ("dat_trzby", data.dat_trzby.clone()),
+        ("dat_trzby", format_datetime(&data.dat_trzby)),
         ("celk_trzba", data.celk_trzba.to_string()),
     ];
     if let Some(e) = &data.eic_poverujiciho {

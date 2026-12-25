@@ -136,7 +136,7 @@ Pokladna ukáže chybu s kódem **997** a text, a prodej **nedokončí**. Účet
 | `Chybna data: …` | pokladna poslala tržbu, kterou nejde přečíst (chybí částka nebo číslo účtenky) | **CLEAR** a znovu zaplatit; když se opakuje, poslat log z RPi (kapitola 7). |
 
 Po chybě stiskněte **CLEAR** a zaplacení zopakujte. Stejná účtenka se pak odešle znovu,
-nevznikne nová tržba.
+nevznikne nová tržba (platí i po restartu RPi).
 
 ### Pokladna hlásí chybu logu / boxu a nedovolí prodat
 
@@ -216,8 +216,12 @@ vygenerujte nový certifikát a nahrajte ho:
 2. Heslo k certifikátu uložte do `/data/openeet/heslo`.
 3. `sudo systemctl restart openeet` a echo test na pokladně (musí dát Echo OK).
 
-Tržby, které EET odmítl kvůli certifikátu, se po opravě znovu zařadí k odeslání příkazem
-(služba musí na chvíli stát, jinak `requeue` odmítne pracovat, aby se tržba neposlala dvakrát):
+Účtenky, které pokladna kvůli chybě 997 nedokončila, zaplaťte po opravě znovu na pokladně.
+Do EET jdou s původním časem, takže vznikne jen jedna tržba, i když jste mezitím restartovali RPi.
+
+Příkaz `requeue` potřebujete jen pro tržby, jejichž účtenka se vytiskla bez FIK a EET je odmítl
+až při pozdějším odeslání. Nedokončené účtenky vynechá a vypíše. Když chcete některou přesto
+odeslat, napište za `requeue` její číslo (služba musí na chvíli stát, jinak `requeue` odmítne pracovat, aby se tržba neposlala dvakrát):
 
 ```
 sudo systemctl stop openeet

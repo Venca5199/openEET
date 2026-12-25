@@ -395,9 +395,6 @@ pub struct QuorionLink<P: Read + Write> {
     /// drifts). `None` = keep the register's time (tests).
     /// Returns None while the RPi clock is not synchronised yet.
     clock: Option<fn() -> Option<NaiveDateTime>>,
-    /// First RPi time per (receipt number, amount), so a register retry of the
-    /// same receipt (after CLEAR) is the same sale for EET and for the spool.
-    seen: std::collections::VecDeque<(String, i64, NaiveDateTime)>,
 }
 
 /// Current Czech local time on the RPi, once its clock is synchronised.
@@ -421,13 +418,11 @@ impl<P: Read + Write> QuorionLink<P> {
             echo,
             warning: None,
             clock: Some(prague_now),
-            seen: Default::default(),
         }
     }
 
     /// Puts a freshly reopened port in place (after USB unplug or a link
-    /// error). Keeps the remembered sale times, so a register retry of a
-    /// receipt after the reconnect is still the same sale.
+    /// error).
     pub fn set_port(&mut self, port: P) {
         self.port = Some(port);
         self.dec = Decoder::default();
@@ -559,26 +554,12 @@ impl<P: Read + Write> RegisterLink for QuorionLink<P> {
             log::info!("quorion: request {}", lines.join(" | "));
             match parse_request(&lines) {
                 Ok(Request::Sale(mut s)) => {
-                    let amount = s.celk_trzba.halere();
-                    let prev = self.seen.iter().find(|(n, a, _)| *n == s.porad_cis && *a == amount);
-                    let t = match prev {
-                        Some((_, _, t)) => *t,
-                        None => {
-                            let t = match self.clock {
-                                None => s.dat_trzby,
-                                Some(c) => c().unwrap_or_else(|| {
-                                    log::warn!("quorion: RPi clock not synchronised, using the register's time");
-                                    s.dat_trzby
-                                }),
-                            };
-                            // Remember the time even when it is the register's,
-                            // so a retry of this receipt is always the same sale.
-                            self.seen.push_back((s.porad_cis.clone(), amount, t));
-                            if self.seen.len() > 100 {
-                                self.seen.pop_front();
-                            }
-                            t
-                        }
+                    let t = match self.clock {
+                        None => s.dat_trzby,
+                        Some(c) => c().unwrap_or_else(|| {
+                            log::warn!("quorion: RPi clock not synchronised, using the register's time");
+                            s.dat_trzby
+                        }),
                     };
                     if t != s.dat_trzby {
                         log::info!("quorion: sale time {} (register said {})", t, s.dat_trzby);
@@ -936,34 +917,6 @@ mod tests {
         let c = device_candidates("/dev/ttyACM0");
         assert_eq!(c[0], "/dev/ttyACM0");
         assert!(c[1..].iter().all(|p| p.starts_with("/dev/ttyACM") && p != "/dev/ttyACM0"));
-    }
-
-    #[test]
-    fn register_retry_keeps_first_rpi_time() {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static TICK: AtomicU32 = AtomicU32::new(0);
-        fn clock() -> Option<NaiveDateTime> {
-            let n = TICK.fetch_add(1, Ordering::SeqCst);
-            NaiveDateTime::parse_from_str(&format!("2026-12-11 07:00:{n:02}"), "%Y-%m-%d %H:%M:%S").ok()
-        }
-        let mut script = Vec::new();
-        for n in ["12", "12", "13"] {
-            for l in ["120=2026-12-11T07:04:30".to_string(), "150=10.00".into(), format!("155={n}"), "999=receipt".into()] {
-                script.extend(build_frame(l.as_bytes()));
-            }
-        }
-        let port = FakePort {
-            input: Arc::new(Mutex::new(script.into_iter().collect())),
-            output: Arc::new(Mutex::new(Vec::new())),
-        };
-        let info = BoxInfo { release: "t".into(), eic: "CZ00000019".into(), unit: "11".into(), delegating: None };
-        let mut link = QuorionLink::new(port, info, Box::new(|| EchoReply { status: 0, text: vec![] }));
-        link.clock = Some(clock);
-        let a = link.next_sale().unwrap().unwrap();
-        let b = link.next_sale().unwrap().unwrap();
-        let c = link.next_sale().unwrap().unwrap();
-        assert_eq!(a.dat_trzby, b.dat_trzby);
-        assert_ne!(a.dat_trzby, c.dat_trzby);
     }
 
     /// A register that answers our reply frames as scripted (ACK, NAK or
