@@ -91,8 +91,15 @@ RPi nemůže ukládat tržby na datový oddíl: oddíl se nepřipojil, je jen pr
 poškozený (vadná SD karta nebo USB flash). **Prodej normálně proběhne**, ale neodeslané tržby
 má openeet jen v paměti a při výpadku proudu by se ztratily.
 
-Varování se ukazuje při každém placení, dokud se oddíl neopraví. Restartujte RPi. Když
-varování nezmizí, vyměňte SD kartu za náhradní.
+Varování se ukazuje při každém placení, dokud se oddíl neopraví.
+
+1. Počkejte, až se neodeslané tržby odešlou. Restart nebo vypnutí RPi by je smazalo z paměti.
+   Spusťte `sudo openeet-rpi log`. Dokud nějaká tržba čeká, přibývá v logu asi každou minutu
+   řádek `resend: … still waiting`. Když dvě minuty žádný takový řádek nepřibude nebo poslední
+   ukazuje `0 still waiting`, nic už nečeká. Příkaz `status` tržby v paměti neukáže.
+   Když řádky přibývají dál, zkontrolujte internet.
+2. Restartujte RPi.
+3. Když varování nezmizí, vyměňte SD kartu za náhradní.
 
 ### Varování „EET: … poskozenych zaznamu trzeb na RPi“
 
