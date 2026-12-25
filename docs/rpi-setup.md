@@ -12,11 +12,13 @@ při úpravě nastavení nebo když se tržbu nepodaří odeslat.
 | oddíl `data`, složka `/data/openeet/` | `openeet.toml` (nastavení), `certifikat.p12`, `heslo`, `spool/` (neodeslané tržby) | zapisovatelný |
 
 - Nastavení a certifikát změníte kdykoli bez vypínání ochrany (upravit soubor
-  v `/data/openeet/`, pak `sudo systemctl restart openeet`).
+  v `/data/openeet/`, pak `sudo openeet-rpi apply`). Příkaz nastavení zkontroluje, přepíše jím
+  záložní kopii v `/etc/openeet/` a restartuje službu. Když je nastavení chybné, nic nezmění.
 - Program je na chráněném oddílu. Při aktualizaci vypněte ochranu, spusťte `update` a ochranu
   znovu zapněte.
 - Když je datový oddíl poškozený nebo chybí, spustí se program se záložní kopií nastavení
-  z `/etc/openeet/`. Neodeslané tržby jsou pak jen v RAM (overlay chráněného systému) a při
+  z `/etc/openeet/`. Proto po každé změně spusťte `apply`; když se kopie liší, hlásí to `status`
+  i log služby. Neodeslané tržby jsou pak jen v RAM (overlay chráněného systému) a při
   výpadku proudu by se ztratily. Prodej dál funguje, ale pokladna při každém placení ukáže
   varování „EET: chyba ulozeni dat na RPi“ a `status` hlásí WARNING. Opravte datový oddíl.
 
@@ -70,6 +72,7 @@ Další příkazy:
 | Příkaz | Co dělá |
 |---|---|
 | `sudo openeet-rpi status` | stav ochrany, datového oddílu, služby a neodeslané tržby |
+| `sudo openeet-rpi apply` | použije změněné nastavení nebo certifikát z `/data/openeet/`, jde i se zapnutou ochranou |
 | `sudo openeet-rpi debug on` | podrobný log služby včetně XML odeslaného do EET a odpovědi; platí i po restartu, jde i se zapnutou ochranou |
 | `sudo openeet-rpi debug save` | uloží log služby do `/data/openeet/log/openeet-<datum>.log` (log v paměti začíná posledním startem RPi) |
 | `sudo openeet-rpi debug off` | vrátí běžný log |

@@ -10,6 +10,8 @@
 # Commands (run as root):
 #   install <openeet-binary> <openeet.toml> <certificate.p12>
 #   update  <openeet-binary>         replace the program (protection must be off)
+#   apply                            use the settings and certificate changed in /data/openeet:
+#                                    check them, renew the fallback copy, restart the service
 #   ro-on                            turn the read-only protection on (reboot)
 #   ro-off                           turn it off for maintenance (reboot)
 #   status                           show protection, data partition and service state
@@ -31,6 +33,7 @@ DATA_LABEL=data
 DATA_DIR=/data
 APP_DIR=$DATA_DIR/openeet
 FALLBACK_DIR=/etc/openeet
+SETTINGS="openeet.toml certifikat.p12 heslo"
 BIN=/usr/local/bin/openeet
 START=/usr/local/bin/openeet-start
 SELF=/usr/local/bin/openeet-rpi
@@ -99,6 +102,7 @@ write_start_script() {
 for dir in /data/openeet /etc/openeet; do
   if [ -r "$dir/openeet.toml" ] && [ -r "$dir/heslo" ]; then
     [ "$dir" = /etc/openeet ] && echo "openeet: datový oddíl nefunguje, použita záložní kopie nastavení" >&2
+    [ "$dir" = /data/openeet ] && /usr/local/bin/openeet-rpi compare >&2
     OPENEET_CERT_PASSWORD=$(cat "$dir/heslo")
     export OPENEET_CERT_PASSWORD
     exec /usr/local/bin/openeet -c "$dir/openeet.toml" run
@@ -158,6 +162,83 @@ wifi_powersave_state() {
   echo "${out:-žádná wifi}"
 }
 
+# Writes settings and certificate to a folder in the form the service uses.
+# Files are 600: the toml may still contain a password until it is removed here.
+write_settings() {
+  local dir=$1 toml=$2 cert=$3
+  install -m 600 "$toml" "$dir/openeet.toml"
+  [ "$cert" -ef "$dir/certifikat.p12" ] || install -m 600 "$cert" "$dir/certifikat.p12"
+  # Point the settings at the copied certificate and the local spool.
+  sed -i -E \
+    -e 's#^[[:space:]]*certificate[[:space:]]*=.*#certificate = "certifikat.p12"#' \
+    -e 's#^[[:space:]]*spool_dir[[:space:]]*=.*#spool_dir = "spool"#' \
+    -e '/^[[:space:]]*certificate_password[[:space:]]*=/d' \
+    "$dir/openeet.toml"
+  grep -q '^spool_dir' "$dir/openeet.toml" || echo 'spool_dir = "spool"' >> "$dir/openeet.toml"
+  # As a service there is no stdin: the register is always the Quorion link.
+  sed -i -E 's#^[[:space:]]*register_link[[:space:]]*=.*#register_link = "quorion"#' "$dir/openeet.toml"
+  grep -q '^register_link' "$dir/openeet.toml" || echo 'register_link = "quorion"' >> "$dir/openeet.toml"
+}
+
+# What the fallback copy should contain now, written to folder $1.
+expected_fallback() {
+  local out=$1 cert
+  cert=$(sed -n -E 's#^[[:space:]]*certificate[[:space:]]*=[[:space:]]*["'"'"']([^"'"'"']*)["'"'"'].*#\1#p' "$APP_DIR/openeet.toml" | head -n 1)
+  case "$cert" in /*) ;; *) cert=$APP_DIR/$cert ;; esac
+  write_settings "$out" "$APP_DIR/openeet.toml" "$cert" && install -m 600 "$APP_DIR/heslo" "$out/heslo"
+}
+
+# Compares the fallback copy with the settings in /data. Without the right to
+# read them, or without /data, the answer is "neznámá".
+fallback_state() {
+  local tmp state=neznámá
+  if [ -r "$APP_DIR/openeet.toml" ] && [ -r "$APP_DIR/heslo" ]; then
+    tmp=$(mktemp -d)
+    if expected_fallback "$tmp" 2>/dev/null; then
+      state=shodná
+      for f in $SETTINGS; do cmp -s "$tmp/$f" "$FALLBACK_DIR/$f" || state=odlišná; done
+    fi
+    rm -rf "$tmp"
+  fi
+  echo "$state"
+}
+
+cmd_apply() {
+  need_root
+  local tmp f
+  if [ ! -r "$APP_DIR/openeet.toml" ] || [ ! -r "$APP_DIR/heslo" ]; then
+    die "v $APP_DIR chybí openeet.toml nebo heslo (je datový oddíl připojen?)"
+  fi
+  # Reads settings, certificate and password without sending or storing anything.
+  OPENEET_CERT_PASSWORD=$(cat "$APP_DIR/heslo") "$BIN" -c "$APP_DIR/openeet.toml" sign >/dev/null \
+    || die "nastavení v $APP_DIR je chybné, nic se nezměnilo"
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp'" EXIT
+  expected_fallback "$tmp"
+  # With the protection on, the copy goes to the real system (to survive a
+  # reboot) and to the running one. Contents go through a pipe, never through
+  # arguments, which other users could read.
+  for f in $SETTINGS; do
+    if overlay_active; then
+      on_real_system sh -c "umask 077; mkdir -p '$FALLBACK_DIR'; cat > '$FALLBACK_DIR/$f'" < "$tmp/$f"
+      on_real_system cat "$FALLBACK_DIR/$f" | cmp -s - "$tmp/$f" || die "záložní kopii $f se nepodařilo zapsat"
+    fi
+    ( umask 077; mkdir -p "$FALLBACK_DIR"; cat "$tmp/$f" > "$FALLBACK_DIR/$f" )
+  done
+  sync
+  [ "$(fallback_state)" = shodná ] || die "záložní kopie nastavení nesouhlasí"
+  systemctl restart openeet.service
+  sleep 2
+  cmd_status
+}
+
+# For the start script: a line for the log when the copies differ.
+cmd_compare() {
+  [ "$(fallback_state)" != odlišná ] \
+    || echo "openeet: záložní kopie nastavení je jiná než $APP_DIR; spusťte sudo openeet-rpi apply"
+}
+
 cmd_install() {
   need_root; need_rw_system
   [ $# -eq 3 ] || die "použití: $0 install <openeet> <openeet.toml> <certifikat.p12>"
@@ -173,22 +254,7 @@ cmd_install() {
 
   read -r -s -p "Heslo k certifikátu: " pw; echo
   for dir in "$APP_DIR" "$FALLBACK_DIR"; do
-    mkdir -p "$dir"
-    # 600 until the password line is removed below; it may contain one.
-    install -m 600 "$toml" "$dir/openeet.toml"
-    install -m 600 "$cert" "$dir/certifikat.p12"
-    ( umask 077; printf '%s' "$pw" > "$dir/heslo" )
-    chmod 600 "$dir/heslo"
-    # Point the settings at the copied certificate and the local spool.
-    sed -i -E \
-      -e 's#^[[:space:]]*certificate[[:space:]]*=.*#certificate = "certifikat.p12"#' \
-      -e 's#^[[:space:]]*spool_dir[[:space:]]*=.*#spool_dir = "spool"#' \
-      -e '/^[[:space:]]*certificate_password[[:space:]]*=/d' \
-      "$dir/openeet.toml"
-    grep -q '^spool_dir' "$dir/openeet.toml" || echo 'spool_dir = "spool"' >> "$dir/openeet.toml"
-    # As a service there is no stdin: the register is always the Quorion link.
-    sed -i -E 's#^[[:space:]]*register_link[[:space:]]*=.*#register_link = "quorion"#' "$dir/openeet.toml"
-    grep -q '^register_link' "$dir/openeet.toml" || echo 'register_link = "quorion"' >> "$dir/openeet.toml"
+    ( umask 077; mkdir -p "$dir"; write_settings "$dir" "$toml" "$cert"; printf '%s' "$pw" > "$dir/heslo" )
   done
   unset pw
 
@@ -227,6 +293,7 @@ cmd_update() {
   sync
   mv -f "$BIN.new" "$BIN"
   install_self
+  write_start_script
   sync
   wifi_powersave_off
   systemctl restart openeet.service
@@ -264,6 +331,11 @@ cmd_status() {
   fi
   echo "wifi:            $(wifi_radio_state)"
   echo "úspora wifi:     $(wifi_powersave_state)"
+  case "$(fallback_state)" in
+    shodná)  echo "záložní kopie:   shodná s nastavením v $APP_DIR" ;;
+    odlišná) echo "záložní kopie:   JINÁ než nastavení v $APP_DIR; spusťte: sudo $SELF_NAME apply" ;;
+    *)       echo "záložní kopie:   nelze porovnat (spusťte přes sudo, s připojeným oddílem $DATA_DIR)" ;;
+  esac
   echo "služba:          $(systemctl is-active openeet.service 2>/dev/null || true)"
   echo "debug log:       $(debug_state)"
   local dir=$APP_DIR
@@ -385,11 +457,13 @@ cmd_wifi() {
 case "${1:-}" in
   install) shift; cmd_install "$@" ;;
   update)  shift; cmd_update "$@" ;;
+  apply)   cmd_apply ;;
+  compare) cmd_compare ;;
   ro-on)   cmd_ro_on ;;
   ro-off)  cmd_ro_off ;;
   status)  cmd_status ;;
   log)     cmd_log ;;
   debug)   shift; cmd_debug "$@" ;;
   wifi)    shift; cmd_wifi "$@" ;;
-  *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

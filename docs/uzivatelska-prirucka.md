@@ -197,7 +197,9 @@ při výpadku evidence se řiďte zákonem a pokyny Finanční správy.
 ## 6. Nastavení a certifikát
 
 Nastavení je v souboru `/data/openeet/openeet.toml`. Úprava nevyžaduje vypnutí ochrany:
-upravte soubor a spusťte `sudo systemctl restart openeet`.
+upravte soubor a spusťte `sudo openeet-rpi apply`. Příkaz nastavení zkontroluje, uloží ho i do
+záložní kopie na systémovém oddílu a restartuje openeet. Bez `apply` by se při poruše datového
+oddílu použilo staré nastavení, například testovací server.
 
 | Položka | Význam |
 |---|---|
@@ -214,7 +216,7 @@ vygenerujte nový certifikát a nahrajte ho:
 
 1. Nový `.p12` zkopírujte do `/data/openeet/` (např. jako `certifikat.p12`, přepsáním starého).
 2. Heslo k certifikátu uložte do `/data/openeet/heslo`.
-3. `sudo systemctl restart openeet` a echo test na pokladně (musí dát Echo OK).
+3. `sudo openeet-rpi apply` a echo test na pokladně (musí dát Echo OK).
 
 Účtenky, které pokladna kvůli chybě 997 nedokončila, zaplaťte po opravě znovu na pokladně.
 Do EET jdou s původním časem, takže vznikne jen jedna tržba, i když jste mezitím restartovali RPi.
