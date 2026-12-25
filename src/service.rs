@@ -351,7 +351,10 @@ impl EetService {
 
     /// Resends every pending sale once. Returns (confirmed, still pending, rejected).
     pub fn retry_pending(&self) -> Result<(usize, usize, usize)> {
-        let keys = self.with_spool(|s| s.pending_keys());
+        let keys = self.with_spool(|s| {
+            s.sync();
+            s.pending_keys()
+        });
         let (mut ok, mut wait, mut bad) = (0, 0, 0);
         let total = keys.len();
         // One sale that keeps failing must not hold back all the others, so a

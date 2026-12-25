@@ -14,13 +14,12 @@
 //!   `rejected/` and are not resent until `requeue`.
 //!
 //! The directory should be on a separate writable data partition (or USB
-//! stick). Every sale is written here before its first send and deleted once
-//! confirmed, so a power cut while sending loses nothing. If the directory is
-//! missing or not writable, writes fail and the register gets a hard error
-//! (the sale is blocked) instead of risking a lost sale.
+//! stick). If it is missing or not writable, the service keeps selling: unsent
+//! sales stay in memory, the cashier gets a warning at every payment, and
+//! [`Spool::sync`] writes them down as soon as the disk works again.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -62,32 +61,48 @@ pub struct Entry {
     pub last_error: Option<String>,
 }
 
+/// Sales without a POK, kept in memory and, whenever possible, on disk.
 pub struct Spool {
-    dir: Option<PathBuf>,
-    /// Set when the directory could not be prepared: every write fails.
-    broken: Option<String>,
+    storage: Storage,
     entries: BTreeMap<String, Entry>,
+    /// Sales whose file on disk is out of date (or should be gone) because a
+    /// write failed. [`Spool::sync`] brings the disk up to date.
+    dirty: BTreeSet<String>,
     /// Files in `corrupt/` (unreadable sales moved aside); each needs a person.
     corrupt: usize,
-    /// Set when the spool is in RAM (tmpfs, the read-only system's overlay):
-    /// it works, but unsent sales are lost at a power cut, so the cashier
-    /// gets a warning (keep selling, just warn).
-    in_ram: Option<&'static str>,
-    /// Last failed disk write (cleared by the next good one).
-    write_error: Option<String>,
-    /// Held for the spool's lifetime: only one openeet works on a spool at a
-    /// time (the service and a CLI `retry` could otherwise send a sale twice).
-    _lock: Option<File>,
 }
 
-/// Error text when another openeet holds the spool.
-pub const BUSY: &str =
-    "used by another running openeet (the service?); stop it first: sudo systemctl stop openeet";
+enum Storage {
+    /// Never touches the disk: tests, `peek`, commands that store nothing.
+    Memory,
+    Disk {
+        dir: PathBuf,
+        /// Held for the spool's lifetime: only one openeet works on a spool at a
+        /// time (the service and a CLI `retry` could otherwise send a sale twice).
+        _lock: File,
+        /// Filesystem type when it lives in RAM (tmpfs, the read-only system's
+        /// overlay): it works, but unsent sales are lost at a power cut.
+        in_ram: Option<&'static str>,
+        /// Last failed write, until the disk works again.
+        error: Option<String>,
+    },
+    /// Could not be opened. Sales stay in memory until `sync` manages to.
+    Failed { dir: PathBuf, why: String },
+}
+
+/// Why a spool cannot be opened.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error("used by another running openeet (the service?); stop it first: sudo systemctl stop openeet")]
+    Busy,
+    #[error("{0}")]
+    Unusable(#[from] std::io::Error),
+}
 
 /// Filesystems that live in RAM: a sale "saved" there is lost at a power cut.
 /// The read-only RPi system is an overlay on tmpfs.
 #[cfg(target_os = "linux")]
-fn in_ram(dir: &Path) -> Option<&'static str> {
+pub fn in_ram(dir: &Path) -> Option<&'static str> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -103,7 +118,7 @@ fn in_ram(dir: &Path) -> Option<&'static str> {
     }
 }
 #[cfg(not(target_os = "linux"))]
-fn in_ram(_dir: &Path) -> Option<&'static str> {
+pub fn in_ram(_dir: &Path) -> Option<&'static str> {
     None
 }
 
@@ -134,51 +149,77 @@ pub fn is_repeat(old: &SaleData, receipt: Receipt, new: &SaleData) -> bool {
 
 impl Spool {
     /// Opens (and creates) the spool directory and loads waiting sales.
-    pub fn open(dir: &Path) -> Self {
-        Self::open_logged(dir, true)
-    }
-
-    /// Like [`Spool::open`], but quiet when the spool is only locked by the
-    /// running service (`openeet status`, where that is the normal state).
-    pub fn open_for_status(dir: &Path) -> Self {
-        Self::open_logged(dir, false)
-    }
-
-    fn open_logged(dir: &Path, log_busy: bool) -> Self {
-        let mut s = Self::empty();
-        match Self::prepare(dir) {
-            Ok(lock) => {
-                s.dir = Some(dir.to_path_buf());
-                s._lock = Some(lock);
-            }
-            Err(e) => {
-                if log_busy || e.to_string() != BUSY {
-                    log::error!(
-                        "spool directory {} is not usable ({e}); selling goes on, unsent sales are kept only in memory",
-                        dir.display()
-                    );
-                }
-                s.broken = Some(format!("{}: {e}", dir.display()));
-                return s;
-            }
-        }
-        s.in_ram = in_ram(dir);
-        if let Some(fs) = s.in_ram {
+    pub fn open(dir: &Path) -> std::result::Result<Self, OpenError> {
+        let lock = Self::prepare(dir)?;
+        let in_ram = in_ram(dir);
+        if let Some(fs) = in_ram {
             log::error!(
                 "spool {} is in RAM ({fs}): unsent sales are lost at a power cut; is the data partition mounted?",
                 dir.display()
             );
         }
+        let storage = Storage::Disk { dir: dir.to_path_buf(), _lock: lock, in_ram, error: None };
+        let mut s = Spool { storage, ..Self::in_memory() };
         s.load(dir, true);
-        s
+        Ok(s)
+    }
+
+    /// For the service, which must sell even without a working disk: an
+    /// unusable directory gives a spool that works in memory for now.
+    pub fn open_or_memory(dir: &Path) -> std::result::Result<Self, OpenError> {
+        match Self::open(dir) {
+            Err(OpenError::Unusable(e)) => {
+                log::error!(
+                    "spool directory {} is not usable ({e}); selling goes on, unsent sales are kept only in memory",
+                    dir.display()
+                );
+                let storage = Storage::Failed { dir: dir.to_path_buf(), why: e.to_string() };
+                Ok(Spool { storage, ..Self::in_memory() })
+            }
+            other => other,
+        }
     }
 
     /// Reads the spool without locking or changing it (`openeet status`
     /// while the service runs). Writes to the result go nowhere.
     pub fn peek(dir: &Path) -> Self {
-        let mut s = Self::empty();
+        let mut s = Self::in_memory();
         s.load(dir, false);
         s
+    }
+
+    /// Brings the disk up to date after a failure: opens a spool that could not
+    /// be opened before and writes what is so far only in memory. Does nothing
+    /// when all is well; otherwise worth calling again and again.
+    pub fn sync(&mut self) {
+        if let Storage::Failed { dir, why } = &mut self.storage {
+            let disk = match Self::open(dir) {
+                Ok(d) => d,
+                Err(e) => {
+                    *why = e.to_string();
+                    return;
+                }
+            };
+            log::info!("spool directory {} works again", dir.display());
+            self.storage = disk.storage;
+            self.corrupt = disk.corrupt;
+            self.dirty = self.entries.keys().cloned().collect();
+            for (k, e) in disk.entries {
+                self.entries.entry(k).or_insert(e);
+            }
+        }
+        let Storage::Disk { dir, error, .. } = &mut self.storage else { return };
+        if self.dirty.is_empty() && error.is_none() {
+            return;
+        }
+        while let Some(key) = self.dirty.first().cloned() {
+            if let Err(e) = write_state(dir, &key, self.entries.get(&key)) {
+                *error = Some(e.to_string());
+                return;
+            }
+            self.dirty.remove(&key);
+        }
+        *error = probe(dir).err().map(|e| e.to_string());
     }
 
     fn load(&mut self, dir: &Path, move_corrupt: bool) {
@@ -234,23 +275,9 @@ impl Spool {
         }
     }
 
-    /// A spool that never touches the disk (tests).
+    /// A spool that never touches the disk.
     pub fn in_memory() -> Self {
-        Self::empty()
-    }
-
-    fn empty() -> Self {
-        Spool { dir: None, broken: None, entries: BTreeMap::new(), corrupt: 0, in_ram: None, write_error: None, _lock: None }
-    }
-
-    /// Why sales cannot be stored, if they cannot.
-    pub fn broken(&self) -> Option<&str> {
-        self.broken.as_deref()
-    }
-
-    /// Filesystem type when the spool is in RAM (data partition missing).
-    pub fn in_ram(&self) -> Option<&'static str> {
-        self.in_ram
+        Spool { storage: Storage::Memory, entries: BTreeMap::new(), dirty: BTreeSet::new(), corrupt: 0 }
     }
 
     /// Unreadable sale files waiting in `corrupt/`.
@@ -258,21 +285,15 @@ impl Spool {
         self.corrupt
     }
 
-    fn prepare(dir: &Path) -> std::io::Result<File> {
+    fn prepare(dir: &Path) -> std::result::Result<File, OpenError> {
         fs::create_dir_all(dir.join("rejected"))?;
         fs::create_dir_all(dir.join("corrupt"))?;
         let lock = File::options().create(true).truncate(false).write(true).open(dir.join(".lock"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(std::io::Error::other(BUSY));
-            }
-            Err(std::fs::TryLockError::Error(e)) => return Err(e),
-        }
-        // Probe that it is really writable (read-only mounts fail here).
-        let probe = dir.join(".probe");
-        File::create(&probe)?;
-        fs::remove_file(&probe)?;
+        lock.try_lock().map_err(|e| match e {
+            fs::TryLockError::WouldBlock => OpenError::Busy,
+            fs::TryLockError::Error(e) => OpenError::Unusable(e),
+        })?;
+        probe(dir)?;
         // Leftovers from a power cut during a write.
         for sub in ["", "rejected"] {
             if let Ok(rd) = fs::read_dir(dir.join(sub)) {
@@ -284,10 +305,6 @@ impl Spool {
             }
         }
         Ok(lock)
-    }
-
-    pub fn is_persistent(&self) -> bool {
-        self.dir.is_some()
     }
 
     pub fn get(&self, key: &str) -> Option<&Entry> {
@@ -321,58 +338,53 @@ impl Spool {
     /// Stores or updates a sale that still needs sending (or a fix).
     ///
     /// The sale is always kept in memory (and resent from there), even when
-    /// the disk write fails: selling must go on. The
-    /// error is returned for the log and remembered for the cashier warning.
+    /// the disk write fails: selling must go on. The error is returned for the
+    /// log and remembered for the cashier warning and the next [`Spool::sync`].
     pub fn put(&mut self, entry: Entry) -> Result<()> {
         let key = sale_key(&entry.data);
-        let written = self.write_entry(&key, &entry);
-        self.entries.insert(key, entry);
-        match &written {
-            Ok(()) if self.broken.is_none() => self.write_error = None,
-            Ok(()) => {}
-            Err(e) => self.write_error = Some(e.to_string()),
-        }
-        written.map_err(Into::into)
+        self.entries.insert(key.clone(), entry);
+        self.store(key)
     }
 
-    fn write_entry(&self, key: &str, entry: &Entry) -> std::io::Result<()> {
-        if let Some(why) = &self.broken {
-            return Err(std::io::Error::other(format!("spool not writable ({why})")));
+    /// Forgets a sale (it was confirmed).
+    pub fn remove(&mut self, key: &str) -> Result<()> {
+        match self.entries.remove(key) {
+            Some(_) => self.store(key.to_string()),
+            None => Ok(()),
         }
-        if let Some(dir) = &self.dir {
-            let (target, other) = match entry.state {
-                State::Pending => (dir.clone(), dir.join("rejected")),
-                State::Rejected => (dir.join("rejected"), dir.clone()),
-            };
-            let bytes = serde_json::to_vec_pretty(entry).map_err(std::io::Error::other)?;
-            write_atomic(&target, &format!("{key}.json"), &bytes)?;
-            remove_synced(&other, &format!("{key}.json"))?;
+    }
+
+    /// Makes the disk agree with memory for one sale.
+    fn store(&mut self, key: String) -> Result<()> {
+        let written = match &mut self.storage {
+            Storage::Memory => return Ok(()),
+            Storage::Failed { why, .. } => Err(std::io::Error::other(format!("spool not usable ({why})"))),
+            Storage::Disk { dir, error, .. } => write_state(dir, &key, self.entries.get(&key))
+                .inspect_err(|e| *error = Some(e.to_string())),
+        };
+        match written {
+            Ok(()) => {
+                self.dirty.remove(&key);
+                self.sync(); // the disk works, so catch up with earlier failures
+                Ok(())
+            }
+            Err(e) => {
+                self.dirty.insert(key);
+                Err(e.into())
+            }
         }
-        Ok(())
     }
 
     /// Why unsent sales are not safe on disk right now, if they are not:
     /// spool unusable, last write failed (read-only, full, damaged) or the
     /// spool is in RAM. Shown to the cashier as a warning.
     pub fn storage_problem(&self) -> Option<String> {
-        if let Some(b) = &self.broken {
-            return Some(b.clone());
+        match &self.storage {
+            Storage::Memory => None,
+            Storage::Failed { why, .. } => Some(why.clone()),
+            Storage::Disk { error: Some(e), .. } => Some(e.clone()),
+            Storage::Disk { in_ram, .. } => in_ram.map(|fs| format!("spool in RAM ({fs})")),
         }
-        if let Some(e) = &self.write_error {
-            return Some(e.clone());
-        }
-        self.in_ram.map(|fs| format!("spool in RAM ({fs})"))
-    }
-
-    /// Forgets a sale (it was confirmed).
-    pub fn remove(&mut self, key: &str) -> Result<()> {
-        if self.entries.remove(key).is_some()
-            && let Some(dir) = &self.dir
-        {
-            remove_synced(dir, &format!("{key}.json"))?;
-            remove_synced(&dir.join("rejected"), &format!("{key}.json"))?;
-        }
-        Ok(())
     }
 
     /// Moves rejected sales back to pending: those with the given receipt
@@ -397,6 +409,30 @@ impl Spool {
         }
         Ok(n)
     }
+}
+
+/// Checks that files can really be written (read-only mounts fail here).
+fn probe(dir: &Path) -> std::io::Result<()> {
+    let probe = dir.join(".probe");
+    File::create(&probe)?;
+    fs::remove_file(&probe)
+}
+
+/// Writes one sale's file, or deletes it when there is no entry.
+fn write_state(dir: &Path, key: &str, entry: Option<&Entry>) -> std::io::Result<()> {
+    let name = format!("{key}.json");
+    let rejected = dir.join("rejected");
+    let Some(entry) = entry else {
+        remove_synced(dir, &name)?;
+        return remove_synced(&rejected, &name);
+    };
+    let (target, other) = match entry.state {
+        State::Pending => (dir, rejected.as_path()),
+        State::Rejected => (rejected.as_path(), dir),
+    };
+    let bytes = serde_json::to_vec_pretty(entry).map_err(std::io::Error::other)?;
+    write_atomic(target, &name, &bytes)?;
+    remove_synced(other, &name)
 }
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
@@ -427,17 +463,6 @@ mod tests {
     use super::*;
     use crate::model::Amount;
 
-    /// `openeet status` while the service holds the lock: reported as busy
-    /// (the status line says "in use by the running service"), not an error.
-    #[test]
-    fn status_open_while_service_holds_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = Spool::open(dir.path());
-        assert!(service.broken().is_none());
-        let status = Spool::open_for_status(dir.path());
-        assert!(status.broken().unwrap().ends_with(BUSY));
-    }
-
     fn data(n: &str) -> SaleData {
         SaleData {
             eic_popl: "CZ00000019".into(),
@@ -460,13 +485,12 @@ mod tests {
     #[test]
     fn survives_restart_and_deletes_after_confirm() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = Spool::open(dir.path());
-        assert!(s.is_persistent());
+        let mut s = Spool::open(dir.path()).unwrap();
         s.put(entry("1", State::Pending)).unwrap();
         s.put(entry("2", State::Rejected)).unwrap();
         drop(s); // restart
 
-        let mut s = Spool::open(dir.path());
+        let mut s = Spool::open(dir.path()).unwrap();
         assert_eq!(s.count(State::Pending), 1);
         assert_eq!(s.count(State::Rejected), 1);
         let k1 = sale_key(&data("1"));
@@ -475,7 +499,7 @@ mod tests {
         s.remove(&k1).unwrap();
         assert_eq!(s.requeue_rejected(&[]).unwrap(), 1);
         drop(s);
-        let s = Spool::open(dir.path());
+        let s = Spool::open(dir.path()).unwrap();
         assert_eq!(s.count(State::Pending), 1);
         assert_eq!(s.count(State::Rejected), 0);
         // Only one file left, no temp files.
@@ -488,21 +512,45 @@ mod tests {
     }
 
     #[test]
-    fn unusable_dir_keeps_sales_in_memory_and_reports_it() {
+    fn unusable_dir_keeps_sales_in_memory_until_it_works() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("not-a-dir");
-        fs::write(&file, b"x").unwrap();
-        let mut s = Spool::open(&file);
-        assert!(!s.is_persistent());
+        let spool = dir.path().join("spool");
+        fs::write(&spool, b"x").unwrap(); // a file instead of a folder
+        assert!(matches!(Spool::open(&spool), Err(OpenError::Unusable(_))));
+        let mut s = Spool::open_or_memory(&spool).unwrap();
         assert!(s.put(entry("1", State::Pending)).is_err());
         assert_eq!(s.count(State::Pending), 1);
+        s.sync();
         assert!(s.storage_problem().is_some());
+
+        fs::remove_file(&spool).unwrap(); // repaired
+        s.sync();
+        assert!(s.storage_problem().is_none());
+        assert_eq!(Spool::peek(&spool).count(State::Pending), 1);
+    }
+
+    /// A sale confirmed while its file could not be deleted must not come back.
+    #[test]
+    fn failed_delete_is_made_up_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Spool::open(dir.path()).unwrap();
+        s.put(entry("1", State::Pending)).unwrap();
+        let file = dir.path().join(format!("{}.json", sale_key(&data("1"))));
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap(); // cannot be deleted as a file
+        assert!(s.remove(&sale_key(&data("1"))).is_err());
+        assert!(s.storage_problem().is_some());
+        fs::remove_dir(&file).unwrap();
+        fs::write(&file, b"{}").unwrap();
+        s.sync();
+        assert!(!file.exists());
+        assert!(s.storage_problem().is_none());
     }
 
     #[test]
     fn failed_write_is_reported_until_a_write_works_again() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = Spool::open(dir.path());
+        let mut s = Spool::open(dir.path()).unwrap();
         fs::remove_dir_all(dir.path().join("rejected")).unwrap();
         fs::write(dir.path().join("rejected"), b"x").unwrap(); // rejected/ is now a file
         assert!(s.put(entry("1", State::Rejected)).is_err());
@@ -517,32 +565,33 @@ mod tests {
     #[test]
     fn second_open_is_refused_while_first_holds_the_spool() {
         let dir = tempfile::tempdir().unwrap();
-        let mut a = Spool::open(dir.path());
+        let mut a = Spool::open(dir.path()).unwrap();
         a.put(entry("1", State::Pending)).unwrap();
-        let b = Spool::open(dir.path());
-        assert!(b.broken().unwrap().ends_with(BUSY));
+        assert!(matches!(Spool::open(dir.path()), Err(OpenError::Busy)));
+        // Not even the service may work beside another one.
+        assert!(matches!(Spool::open_or_memory(dir.path()), Err(OpenError::Busy)));
         // Reading while the service runs still works.
         assert_eq!(Spool::peek(dir.path()).count(State::Pending), 1);
         drop(a);
-        assert!(Spool::open(dir.path()).broken().is_none());
+        assert!(Spool::open(dir.path()).is_ok());
     }
 
     #[test]
     fn corrupt_file_is_moved_aside_and_counted() {
         let dir = tempfile::tempdir().unwrap();
         {
-            let mut s = Spool::open(dir.path());
+            let mut s = Spool::open(dir.path()).unwrap();
             s.put(entry("1", State::Pending)).unwrap();
         }
         std::fs::write(dir.path().join("bad.json"), b"{ half writ").unwrap();
-        let s = Spool::open(dir.path());
+        let s = Spool::open(dir.path()).unwrap();
         assert_eq!(s.count(State::Pending), 1);
         assert_eq!(s.corrupt(), 1);
         assert!(dir.path().join("corrupt/bad.json").exists());
         assert!(!dir.path().join("bad.json").exists());
         drop(s);
         // Still counted after a restart, until someone deletes it.
-        assert_eq!(Spool::open(dir.path()).corrupt(), 1);
+        assert_eq!(Spool::open(dir.path()).unwrap().corrupt(), 1);
     }
 
     #[test]
@@ -552,9 +601,8 @@ mod tests {
             return; // no tmpfs here to test with
         }
         let dir = tempfile::tempdir_in(shm).unwrap();
-        let mut s = Spool::open(dir.path());
-        assert!(s.broken().is_none());
-        assert_eq!(s.in_ram(), Some("tmpfs"));
+        let mut s = Spool::open(dir.path()).unwrap();
+        assert!(s.storage_problem().unwrap().contains("tmpfs"));
         s.put(entry("1", State::Pending)).unwrap();
     }
 }

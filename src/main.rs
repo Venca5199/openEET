@@ -10,7 +10,7 @@ use openeet::client::HttpTransport;
 use openeet::config::Config;
 use openeet::message::{build_signed_request, new_header};
 use openeet::model::{Amount, RegisterSale, SaleData, format_datetime};
-use openeet::spool::{Receipt, Spool, State};
+use openeet::spool::{OpenError, Receipt, Spool, State, in_ram};
 use openeet::quorion::{self, QuorionLink};
 use openeet::register::{LineLink, RegisterLink, format_outcome};
 use openeet::service::{EetService, Outcome};
@@ -95,14 +95,13 @@ fn now_sale(number: &str, amount: &str, time: Option<&str>) -> Result<RegisterSa
     })
 }
 
-fn build(cfg: &Config) -> Result<EetService> {
+fn build(cfg: &Config, spool: Spool) -> Result<EetService> {
     let cert = CashierCert::from_p12_file(&cfg.certificate, &cfg.password()?)?;
     if let Ok(d) = cert.days_left()
         && d < 30 {
             log::warn!("cashier certificate expires in {d} days ({})", cert.not_after());
         }
     let transport = HttpTransport::new(&cfg.url()?, cfg.timeout());
-    let spool = Spool::open(&cfg.spool_dir);
     EetService::new(cfg.identity(), cert, Box::new(transport), spool)
 }
 
@@ -142,7 +141,7 @@ fn real_main() -> Result<()> {
 
     match cli.cmd {
         Cmd::Run => {
-            let svc = Arc::new(build(&cfg)?);
+            let svc = Arc::new(build(&cfg, Spool::open_or_memory(&cfg.spool_dir)?)?);
             if let Ok(level) = std::env::var("RUST_LOG") {
                 log::info!("log level RUST_LOG={level}");
             }
@@ -226,30 +225,25 @@ fn real_main() -> Result<()> {
             }
         }
         Cmd::Sale { number, amount, time } => {
-            let svc = build(&cfg)?;
+            // Without a working spool an unsent sale would be lost when the command ends.
+            let svc = build(&cfg, Spool::open(&cfg.spool_dir)?)?;
             print_outcome(&svc.record(&now_sale(&number, &amount, time.as_deref())?));
             Ok(())
         }
         Cmd::Check { amount } => {
-            let svc = build(&cfg)?;
+            let svc = build(&cfg, Spool::in_memory())?;
             let n = format!("CHECK{}", chrono::Utc::now().timestamp());
             print_outcome(&svc.verify(&now_sale(&n, &amount, None)?)?);
             Ok(())
         }
         Cmd::Retry => {
-            let svc = build(&cfg)?;
-            if let Some(why) = svc.with_spool(|s| s.broken().map(String::from)) {
-                return Err(openeet::Error::Config(format!("spool {why}")));
-            }
+            let svc = build(&cfg, Spool::open(&cfg.spool_dir)?)?;
             let (ok, wait, bad) = svc.retry_pending()?;
             println!("{ok} confirmed, {wait} still waiting, {bad} rejected");
             Ok(())
         }
         Cmd::Requeue { numbers } => {
-            let mut s = Spool::open(&cfg.spool_dir);
-            if let Some(why) = s.broken() {
-                return Err(openeet::Error::Config(format!("spool {why}")));
-            }
+            let mut s = Spool::open(&cfg.spool_dir)?;
             println!("{} sale(s) put back into the queue", s.requeue_rejected(&numbers)?);
             let left: Vec<_> = s
                 .entries()
@@ -273,19 +267,18 @@ fn real_main() -> Result<()> {
                 cert.not_after()
             );
             println!("endpoint:    {}", cfg.url()?);
-            let s = Spool::open_for_status(&cfg.spool_dir);
-            let (s, state) = match s.broken().map(String::from) {
-                None => (s, "writable".to_string()),
-                Some(b) if b.ends_with(openeet::spool::BUSY) => {
+            let (s, state) = match Spool::open(&cfg.spool_dir) {
+                Ok(s) => (s, "writable".to_string()),
+                Err(OpenError::Busy) => {
                     (Spool::peek(&cfg.spool_dir), "in use by the running service".to_string())
                 }
-                Some(b) => (
+                Err(OpenError::Unusable(e)) => (
                     Spool::peek(&cfg.spool_dir),
-                    format!("NOT USABLE ({b}); sales go on, unsent ones only in memory, register shows a warning"),
+                    format!("NOT USABLE ({e}); sales go on, unsent ones only in memory, register shows a warning"),
                 ),
             };
             println!("spool:       {} ({state})", cfg.spool_dir.display());
-            if let Some(fs) = s.in_ram() {
+            if let Some(fs) = in_ram(&cfg.spool_dir) {
                 println!(
                     "WARNING:     spool is in RAM ({fs}): unsent sales are lost at a power cut; is /data mounted?"
                 );

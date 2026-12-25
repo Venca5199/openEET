@@ -31,13 +31,15 @@ při úpravě nastavení nebo když se tržbu nepodaří odeslat.
   Přežijí i vypnutí nebo výpadek proudu během odesílání; po startu se hned pošlou znovu.
 - **Když zápis nejde** (datový oddíl je jen pro čtení, plný nebo poškozený), prodej proběhne,
   neodeslané tržby drží openeet jen v paměti a pokladna při každém placení ukáže varování
-  „EET: chyba ulozeni dat na RPi“, dokud se zápis znovu nepovede.
+  „EET: chyba ulozeni dat na RPi“, dokud se zápis znovu nepovede. openeet to
+  zkouší každou minutu a pak tržby z paměti zapíše. Restart je potřeba jen tehdy, když oddíl
+  chyběl už při startu služby.
 - Zápis je atomický (dočasný soubor, `fsync`, přejmenování, `fsync` adresáře): po výpadku
   proudu je na disku buď stará, nebo nová verze, nikdy napůl zapsaný soubor.
 - Tržby, které server odmítl (např. špatný certifikát), se přesunou do `spool/rejected/`
   a znovu se pošlou až po opravě: buď když je obsluha znovu zaplatí na pokladně, nebo příkazem
   `openeet requeue`. Ten vynechá účtenky, které pokladna nedokončila (při zastavené službě: spool
-  smí používat jen jeden openeet naráz, `retry` i `requeue` při běžící službě odmítnou).
+  smí používat jen jeden openeet naráz, `sale`, `retry` i `requeue` při běžící službě odmítnou).
 - Soubor tržby, který nejde přečíst, se přesune do `spool/corrupt/` a pokladna ukazuje
   varování, dokud ho někdo neprověří a nesmaže.
 

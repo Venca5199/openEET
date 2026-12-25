@@ -157,7 +157,7 @@ fn service_on_disk(script: &Script, dir: &std::path::Path) -> EetService {
         eic_poverujiciho: None,
         povereni_vice_popl: false,
     };
-    EetService::new(identity, test_cert(), Box::new(script.clone()), Spool::open(dir)).unwrap()
+    EetService::new(identity, test_cert(), Box::new(script.clone()), Spool::open_or_memory(dir).unwrap()).unwrap()
 }
 
 fn json_files(dir: &std::path::Path) -> usize {
@@ -227,7 +227,7 @@ fn sale_is_saved_before_sending_and_sold_with_warning_without_storage() {
         povereni_vice_popl: false,
     };
     let spy = Spy(dir.path().to_path_buf(), seen.clone());
-    let svc = EetService::new(identity, test_cert(), Box::new(spy), Spool::open(dir.path())).unwrap();
+    let svc = EetService::new(identity, test_cert(), Box::new(spy), Spool::open(dir.path()).unwrap()).unwrap();
     assert!(matches!(svc.record(&sale("8", "10")), Outcome::Confirmed { .. }));
     assert_eq!(*seen.lock().unwrap(), vec![1]);
     assert_eq!(json_files(dir.path()), 0);
@@ -386,7 +386,7 @@ fn receipt_paid_again_after_restart_is_one_sale() {
     assert_eq!(sent_times(&s), ["2026-12-25T10:00:00", "2026-12-25T10:00:00"]);
     drop(svc);
 
-    let mut spool = Spool::open(dir.path());
+    let mut spool = Spool::open(dir.path()).unwrap();
     assert_eq!(spool.requeue_rejected(&[]).unwrap(), 0);
     assert_eq!(spool.entries().count(), 0);
 }
@@ -411,7 +411,7 @@ fn receipt_paid_again_after_power_cut_is_one_sale() {
             eic_poverujiciho: None,
             povereni_vice_popl: false,
         };
-        let svc = EetService::new(identity, test_cert(), Box::new(Dies), Spool::open(dir.path())).unwrap();
+        let svc = EetService::new(identity, test_cert(), Box::new(Dies), Spool::open(dir.path()).unwrap()).unwrap();
         let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             svc.record(&sale_at("500", "100", "2026-12-25T10:00:00"))
         }));
@@ -450,7 +450,7 @@ fn receipt_paid_again_uses_the_corrected_settings() {
             eic_poverujiciho: None,
             povereni_vice_popl: false,
         };
-        EetService::new(identity, test_cert(), Box::new(s.clone()), Spool::open(dir.path())).unwrap()
+        EetService::new(identity, test_cert(), Box::new(s.clone()), Spool::open(dir.path()).unwrap()).unwrap()
     };
     with_eic("CZ12345678").record(&sale_at("1", "10", "2026-12-25T10:00:00"));
     with_eic("CZ00000019").record(&sale_at("1", "10", "2026-12-25T10:03:00"));
@@ -491,7 +491,7 @@ fn requeue_leaves_out_receipts_the_register_blocked() {
     assert!(matches!(svc.record(&sale("2", "20")), Outcome::Rejected { .. }));
     drop(svc);
 
-    let mut spool = Spool::open(dir.path());
+    let mut spool = Spool::open(dir.path()).unwrap();
     assert_eq!(spool.requeue_rejected(&[]).unwrap(), 1);
     let left: Vec<_> = spool.entries().filter(|(_, e)| e.state == State::Rejected).collect();
     assert_eq!(left[0].1.data.porad_cis, "2");
@@ -517,4 +517,24 @@ fn file_from_an_older_version_is_sent_and_deleted() {
     assert_eq!(svc.retry_pending().unwrap(), (1, 0, 0));
     assert!(s.sent.lock().unwrap()[0].contains("dat_trzby=\"2026-12-23T10:00:00+01:00\" "));
     assert_eq!(json_files(dir.path()), 0);
+}
+
+/// The data partition is missing at the start and comes back: the next resend
+/// round writes the unsent sales down and the cashier's warning ends.
+#[test]
+fn storage_recovers_without_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool");
+    std::fs::write(&spool, b"x").unwrap();
+    let s = Script::default();
+    s.replies.lock().unwrap().extend((0..3).map(|_| PostResult::NoAnswer("down".into())));
+    let svc = service_on_disk(&s, &spool);
+    svc.record(&sale("1", "10"));
+    assert_eq!(svc.retry_pending().unwrap(), (0, 1, 0));
+    assert!(svc.register_warning(None).is_some());
+
+    std::fs::remove_file(&spool).unwrap();
+    assert_eq!(svc.retry_pending().unwrap(), (0, 1, 0));
+    assert_eq!(json_files(&spool), 1);
+    assert!(svc.register_warning(None).is_none());
 }

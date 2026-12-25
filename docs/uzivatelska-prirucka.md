@@ -91,7 +91,8 @@ RPi nemůže ukládat tržby na datový oddíl: oddíl se nepřipojil, je jen pr
 poškozený (vadná SD karta nebo USB flash). **Prodej normálně proběhne**, ale neodeslané tržby
 má openeet jen v paměti a při výpadku proudu by se ztratily.
 
-Varování se ukazuje při každém placení, dokud se oddíl neopraví.
+Varování se ukazuje při každém placení, dokud se oddíl neopraví. Když začne sám znovu fungovat,
+openeet tržby z paměti do minuty zapíše a varování zmizí. Jinak:
 
 1. Počkejte, až se neodeslané tržby odešlou. Restart nebo vypnutí RPi by je smazalo z paměti.
    Spusťte `sudo openeet-rpi log`. Dokud nějaká tržba čeká, přibývá v logu asi každou minutu
