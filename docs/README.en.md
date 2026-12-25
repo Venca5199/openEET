@@ -7,21 +7,22 @@ The register reports each sale, openeet signs it with the taxpayer's cashier
 certificate, sends it to the Financial Administration, and reports the result
 (confirmation code POK, "queued" or an error) back to the register.
 
-Storage is minimal on purpose, for a Raspberry Pi with a read-only SD card:
-each sale is written as one small file in `spool_dir` before it is sent and
-deleted as soon as its POK arrives, so nothing is kept long-term but a power
-cut while sending loses nothing. Unconfirmed sales stay there and are resent
-automatically (the law allows up to 48 hours). If `spool_dir` is not writable,
-the register gets a hard error instead of a sale that could be lost. See
+openeet is meant to run on a Raspberry Pi with a read-only SD card, so it stores
+little. It writes each sale as one small file in `spool_dir` before sending it and
+deletes the file when the POK arrives. A sale interrupted by a power cut is
+therefore still on disk. openeet resends unconfirmed sales automatically (the law
+allows up to 48 hours). If `spool_dir` is not writable, the sale still goes
+through. openeet then keeps unsent sales only in memory and the register shows a
+warning at each payment. See
 [docs/rpi-setup.md](rpi-setup.md).
 
 Czech README and user manual: [../README.md](../README.md),
 [uzivatelska-prirucka.md](uzivatelska-prirucka.md).
 
 Status (23 Dec 2026): the EET 2.0 side is done and tested against the official
-Playground. The Quorion QMP 2000 driver is done; the register side was tested on the
+Playground. The Quorion QMP 2000 driver is done. The register side was tested on the
 real register against the box emulator (echo, sale, storno, offline, error 997,
-warning). The real openeet has also run a full day with the register against the Playground
+warning). openeet itself has also run a full day with the register against the Playground
 ([hw-test.md](hw-test.md)). Ready-to-copy Raspberry Pi packages are built
 by GitHub Actions ("Raspberry Pi build"; a `v*` tag publishes them under Releases).
 
@@ -59,10 +60,10 @@ Commands: `run`, `sale`, `check`, `retry`, `requeue`, `status`, `sign`
 
 Everything register-specific is behind the `RegisterLink` trait in
 [src/register.rs](../src/register.rs): `next_sale()` delivers a sale,
-`report()` sends the outcome back, so the link is two-way.
+`report()` sends the outcome back.
 
 With `register_link = "line"`, `openeet run` speaks a line protocol on
-stdin/stdout, handy for tests and other registers:
+stdin/stdout, for tests and other registers:
 
 ```
 register → SALE|<receipt no>|<YYYY-MM-DD HH:MM:SS>|<amount>[|<register id>[|<prepaid top-up>[|<prepaid draw>]]]
@@ -77,11 +78,13 @@ bridge   → OK|<receipt no>|<POK>[|TEST]
 `register_link = "quorion"` makes openeet take the place of the old Quorion EET box:
 [src/quorion.rs](../src/quorion.rs) speaks the box protocol on `register_device`
 (USB: register parameter 203 = 19, `/dev/ttyACM0`; RS232: 203 = port number).
-Sale time (120), total (150) and receipt number (155) go to EET; the POK goes back
-in the FIK field (002), which has the same 39-character shape. The echo test on the
-register (6000 + TYPE) sends a verification message to EET, so "Echo OK" means the
-whole chain works. [tools/qmp_register_sim.py](../tools/qmp_register_sim.py) plays the
-register for tests without hardware (`--pty`).
+The total (150) and receipt number (155) go to EET. The sale time comes from the
+Raspberry Pi clock, or from the register (120) until that clock is synchronised.
+The POK goes back in the FIK field (002), which has the same 39-character format. The echo test on the
+register (6000 + TYPE) sends a verification message to EET, so "Echo OK" means that
+the register link, the certificate and the EET connection work.
+[tools/qmp_register_sim.py](../tools/qmp_register_sim.py) simulates the register for
+tests without hardware (`--pty`).
 
 The register's own box link (used by the old EET box and the German TSE-Box) uses
 DLE/STX framing, CRC-16/MODBUS and ACK/NAK replies.
@@ -96,7 +99,7 @@ matching emulator [tools/qmp_eet_box_emulator.py](../tools/qmp_eet_box_emulator.
 1. In DIS+ (MOJE daně): activate EET, create the evidence unit, generate the cashier certificate.
 2. Set `eic_popl`, `id_jednotky`, `id_pokl`, `certificate` and `environment = "production"`.
 3. Put the certificate password in `OPENEET_CERT_PASSWORD`, not in the file.
-4. Keep the register clock correct (the sale time is sent). Put `spool_dir` on a writable data partition (rpi-setup.md).
+4. Give the Raspberry Pi internet access so its clock is correct (openeet sends it as the sale time). Put `spool_dir` on a writable data partition (rpi-setup.md).
 5. Renew the certificate before it expires (valid 366 days; `status` shows the date).
 
 ## Ready to ship when

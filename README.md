@@ -9,8 +9,7 @@ připojeném k pokladně.
 
 Pokladna předá tržbu, openeet ji podepíše pokladním certifikátem poplatníka a odešle
 Finanční správě. Pokladně pak vrátí výsledek: potvrzovací kód **POK**, který se vytiskne
-na účtenku, nebo zprávu, že se tržba odešle později, nebo chybu. Pokladna se tak vždy
-dozví, jak odeslání dopadlo.
+na účtenku, nebo zprávu, že se tržba odešle později, nebo chybu.
 
 Dokumentace:
 
@@ -24,8 +23,8 @@ Dokumentace:
 
 Pokladny **Quorion QMP 2000** jsou technicky v pořádku a jejich česká verze firmwaru
 umí komunikovat s EET boxem. Výrobce je ale pro EET 2.0 znovu zprovoznit nechtěl, a tak
-by skončily jako odpad. openeet proto převezme roli původního EET boxu Quorion: pokladna
-mluví se „svým boxem“ jako dřív a openeet místo něj komunikuje s EET 2.0.
+by skončily jako odpad. openeet proto nahrazuje původní EET box Quorion. Pokladna s ním
+komunikuje stejným protokolem jako s boxem a openeet odesílá tržby do EET 2.0.
 
 Jak to funguje:
 
@@ -37,7 +36,7 @@ Jak to funguje:
 - Z pokladny openeet přebírá celkovou částku (pole 150) a číslo účtenky (155).
   Čas tržby bere z hodin Raspberry Pi, protože hodiny pokladny bývají posunuté.
 - POK vrací v poli FIK (002), které má stejný tvar, a pokladna ho vytiskne na účtenku.
-- Na pokladně se mění jen jeden parametr, firmware ani program zůstávají. **Nikdy**
+- Na pokladně se mění jen parametr 203. Firmware a program zůstávají beze změny. **Nikdy**
   nespouštějte BootBlock, nahrávání firmwaru ani tovární reset: přišli byste o českou
   verzi firmwaru s EET a její aktivaci.
 

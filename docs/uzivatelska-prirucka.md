@@ -6,7 +6,7 @@ testovací postup v [hw-test.md](hw-test.md).
 
 ## 1. Co openeet dělá
 
-openeet je malý program na Raspberry Pi (dále RPi), který nahrazuje původní EET box
+openeet je program na Raspberry Pi (dále RPi), který nahrazuje původní EET box
 Quorion. Pokladna mu po každém zaplacení předá tržbu a openeet ji:
 
 1. uloží na datový oddíl RPi (aby se neztratila),
@@ -14,7 +14,7 @@ Quorion. Pokladna mu po každém zaplacení předá tržbu a openeet ji:
 3. vrátí pokladně výsledek: kód **POK**, který se vytiskne na účtenku v řádku FIK,
 4. po přijetí POK tržbu z RPi smaže.
 
-Obsluha pokladny pracuje stejně jako dřív. Nic se na pokladně nespouští ani nepotvrzuje navíc.
+Obsluha na pokladně nic navíc nespouští ani nepotvrzuje.
 
 ```
 Pokladna QMP 2000  ──USB──  Raspberry Pi (openeet)  ──internet──  EET 2.0 (Finanční správa)
@@ -38,7 +38,7 @@ Pokladna QMP 2000  ──USB──  Raspberry Pi (openeet)  ──internet──
    asi do minuty po zapnutí RPi.
 2. Na začátku dne doporučujeme **echo test**: na pokladně **6000 + TYPE**.
    Pokladna vytiskne výpis s verzí openeet, DIČ a číslem provozovny a na konci
-   **Echo OK**. Echo test ověří celý řetězec až na server EET.
+   **Echo OK**. Echo test ověří spojení pokladny s RPi, certifikát i spojení se serverem EET.
 3. Prodávejte jako obvykle. Po zaplacení pokladna počká na odpověď (obvykle zlomek
    sekundy, nejvýš několik sekund) a vytiskne účtenku.
 
@@ -59,7 +59,7 @@ stejně jako prodej a dostane vlastní POK.
 
 Čas tržby posílá openeet podle hodin RPi, které se samy seřizují z internetu. Dokud se
 hodiny RPi po zapnutí neseřídí (RPi nemá baterii s hodinami), použije se čas z pokladny.
-Hodiny pokladny proto na EET vliv nemají, přesto je občas srovnejte, ať sedí na účtenkách.
+Hodiny pokladny pak na EET nemají vliv. Občas je srovnejte, ať na účtenkách sedí čas.
 
 ## 4. Hlášení na pokladně a co s nimi
 
@@ -69,7 +69,7 @@ Když RPi nemá internet nebo server EET neodpoví včas, **prodej proběhne nor
 jen na účtence chybí FIK. Tržba zůstane uložená v RPi a openeet ji sám znovu odesílá
 (každou minutu), dokud ji EET nepřijme. Zákon na to dává 48 hodin.
 
-Co udělat: zkontrolovat internet (router, kabel, Wi-Fi). Víc nic, doodeslání je automatické.
+Zkontrolujte internet (router, kabel, Wi-Fi). Neodeslané tržby pak openeet odešle sám.
 
 ### Varování „EET OFFLINE: … neodeslanych …“
 
@@ -88,23 +88,32 @@ Varování zmizí samo, jakmile se tržby odešlou. Pokud trvá dlouho a blíž�
 ### Varování „EET: chyba ulozeni dat na RPi (datovy oddil)“
 
 RPi nemůže ukládat tržby na datový oddíl: oddíl se nepřipojil, je jen pro čtení, plný nebo
-poškozený (vadná SD karta nebo USB flash). Neodeslané tržby pak openeet drží jen v paměti. **Prodej normálně proběhne**, ale při výpadku
-proudu by se neodeslané tržby ztratily. Varování se ukazuje při každém placení, dokud se oddíl
-neopraví: restartujte RPi, a když varování nezmizí, vyměňte SD kartu za náhradní.
+poškozený (vadná SD karta nebo USB flash). **Prodej normálně proběhne**, ale neodeslané tržby
+má openeet jen v paměti a při výpadku proudu by se ztratily.
+
+Varování se ukazuje při každém placení, dokud se oddíl neopraví.
+
+1. Počkejte, až se neodeslané tržby odešlou. Restart nebo vypnutí RPi by je smazalo z paměti.
+   Spusťte `sudo openeet-rpi log`. Dokud nějaká tržba čeká, přibývá v logu asi každou minutu
+   řádek `resend: … still waiting`. Když dvě minuty žádný takový řádek nepřibude nebo poslední
+   ukazuje `0 still waiting`, nic už nečeká. Příkaz `status` tržby v paměti neukáže.
+   Když řádky přibývají dál, zkontrolujte internet.
+2. Restartujte RPi.
+3. Když varování nezmizí, vyměňte SD kartu za náhradní.
 
 ### Varování „EET: … poskozenych zaznamu trzeb na RPi“
 
 RPi našlo soubor neodeslané tržby, který nejde přečíst (např. vadná SD karta). Soubor
 přesunulo do `/data/openeet/spool/corrupt/`, aby se neztratil. Prodej normálně proběhne,
-varování se ale ukazuje při každém placení, dokud soubor někdo nevyřeší: pošlete ho
-(nebo log, kapitola 7) servisu, a po vyřešení ho ze složky `corrupt/` smažte.
+varování se ale ukazuje při každém placení, dokud je soubor ve složce `corrupt/`. Pošlete ho
+(nebo log, kapitola 7) servisu a po vyřešení ho smažte.
 
 ### Varování z EET („EET varovani …“)
 
 EET může tržbu přijmout a zároveň poslat varování, že je něco v nastavení špatně.
 Pokladna ukáže text na displeji, **prodej proběhne** a účtenka má FIK; u DIČ je jen značka
-s kódem varování. Varování ale znamená chybu v nastavení, kterou je potřeba opravit
-(kapitola 6), jinak se bude opakovat u každé účtenky.
+s kódem varování. Chybu v nastavení opravte (kapitola 6), jinak se varování bude opakovat
+u každé účtenky.
 
 | Kód | Význam | Co opravit |
 |---|---|---|
@@ -135,11 +144,11 @@ To znamená, že **RPi vůbec neodpovídá**: je vypnuté, openeet neběží neb
 USB kabel. Pokladna si v tom případě tržbu nepamatuje a prodej zablokuje.
 
 1. Zkontrolujte USB kabel na obou stranách a že RPi svítí.
-2. Po vytažení a zastrčení USB kabelu se openeet do pár sekund připojí sám. Nejjistější je
+2. Po vytažení a zastrčení USB kabelu se openeet do pár sekund připojí sám. Nejspolehlivější je
    mít v `openeet.toml` jako `register_device` stálý název z `ls -l /dev/serial/by-id/`
    (QMP 2000: `/dev/serial/by-id/usb-STMicroelectronics_STR91x_Virtual_COM_Port_Demo_1.000-if00`).
    S `/dev/ttyACM0` openeet zkusí i jiná čísla (`/dev/ttyACM1` …).
-   Když ne, odpojte a zapojte napájení RPi a počkejte minutu. openeet se po startu sám připojí.
+   Když se openeet nepřipojí, odpojte a zapojte napájení RPi a počkejte minutu.
 3. Zkuste echo test 6000 + TYPE.
 4. Když RPi nenaběhne, vložte náhradní SD kartu.
 
@@ -151,13 +160,13 @@ při výpadku evidence se řiďte zákonem a pokyny Finanční správy.
 
 | Výpis | Význam |
 |---|---|
-| Echo OK | vše funguje až na server EET |
+| Echo OK | funguje spojení s RPi, certifikát i spojení se serverem EET |
 | Echo Error 999 „EET server nedostupny …“ | RPi se nedostane na server EET: internet |
 | Echo Error 995 | prošlý certifikát (kapitola 6) |
 | Echo Error 997 + text | EET ověřovací zprávu odmítl: nastavení nebo certifikát |
 | Echo Error 1–7 + text | varování EET (tabulka výše): chyba v nastavení |
 
-## 5. Raspberry Pi: co je dobré vědět
+## 5. Provoz Raspberry Pi
 
 - Systém na SD kartě je **jen pro čtení**, takže RPi můžete kdykoli vypnout vytažením
   ze zásuvky a po zapnutí vždy naběhne. Zapisuje se jen na malý datový oddíl
