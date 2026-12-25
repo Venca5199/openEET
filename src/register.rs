@@ -1,14 +1,11 @@
 //! Connection to the cash register (two-way).
 //!
-//! The real Quorion QMP 2000 RS232 protocol is not known yet. Everything
-//! register-specific goes behind [`RegisterLink`]: the link delivers sales
-//! and receives the EET outcome for each one, so the register can show
-//! acceptance, "queued" or an error to the cashier.
+//! Everything specific to one kind of register goes behind [`RegisterLink`]:
+//! the link delivers sales and passes the EET outcome back, so the register
+//! can show it to the cashier. The Quorion QMP 2000 is in [`crate::quorion`].
 //!
-//! [`LineLink`] is a simple text protocol over any byte stream (stdin/stdout,
-//! a TCP socket, or later a serial port). It is useful for testing now and
-//! can serve as a fallback; the Quorion driver will be a second
-//! implementation of the same trait.
+//! [`LineLink`] is a simple text protocol over any byte stream, for tests and
+//! for registers that can send a line of text.
 
 use std::io::{BufRead, Write};
 
@@ -16,20 +13,28 @@ use chrono::NaiveDateTime;
 
 use crate::error::{Error, Result};
 use crate::model::{Amount, RegisterSale};
-use crate::service::Outcome;
+use crate::service::{CashierWarning, Check, Outcome};
+
+/// What the register wants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Sale(RegisterSale),
+    /// Test the whole way to EET without recording anything.
+    Echo,
+}
 
 /// What a register driver must provide.
 pub trait RegisterLink {
-    /// Blocks until the register reports the next sale. `Ok(None)` = link closed.
-    fn next_sale(&mut self) -> Result<Option<RegisterSale>>;
+    /// Blocks until the register wants something. `Ok(None)` = link closed.
+    fn next(&mut self) -> Result<Option<Event>>;
 
-    /// Sends the EET result for `sale` back to the register.
-    fn report(&mut self, sale: &RegisterSale, outcome: &Outcome) -> Result<()>;
+    /// Sends the EET result for `sale` back to the register, with a warning
+    /// for the cashier that must not block the sale. Returns whether the
+    /// register took the whole answer; if not, it reports the sale again.
+    fn report(&mut self, sale: &RegisterSale, outcome: &Outcome, warning: Option<&CashierWarning>) -> Result<bool>;
 
-    /// Called when a line/frame from the register could not be understood.
-    fn report_garbage(&mut self, _why: &str) -> Result<()> {
-        Ok(())
-    }
+    /// Answers [`Event::Echo`].
+    fn report_check(&mut self, check: &Result<Check>) -> Result<()>;
 }
 
 /// Line protocol, one message per line, fields separated by `|`.
@@ -40,7 +45,7 @@ pub trait RegisterLink {
 ///
 /// Bridge → register:
 /// `OK|<porad_cis>|<POK>[|TEST]`, `QUEUED|<porad_cis>|<reason>`,
-/// `ERR|<porad_cis>|<code>|<text>`, `INVALID|<porad_cis>|<text>`, `CHECK|<porad_cis>`
+/// `ERR|<porad_cis>|<code>|<text>`, `INVALID|<porad_cis>|<text>`
 pub struct LineLink<R: BufRead, W: Write> {
     reader: R,
     writer: W,
@@ -91,13 +96,12 @@ pub fn format_outcome(sale: &RegisterSale, o: &Outcome) -> String {
         }
         Outcome::Queued { reason } => format!("QUEUED|{n}|{reason}"),
         Outcome::Rejected { code, text } => format!("ERR|{n}|{code}|{text}"),
-        Outcome::Verified { .. } => format!("CHECK|{n}"),
         Outcome::Invalid { text } => format!("INVALID|{n}|{text}"),
     }
 }
 
 impl<R: BufRead, W: Write> RegisterLink for LineLink<R, W> {
-    fn next_sale(&mut self) -> Result<Option<RegisterSale>> {
+    fn next(&mut self) -> Result<Option<Event>> {
         loop {
             if let Some(g) = self.pending_garbage.take() {
                 self.write_line(&format!("INVALID||{g}"))?;
@@ -110,15 +114,19 @@ impl<R: BufRead, W: Write> RegisterLink for LineLink<R, W> {
                 continue;
             }
             match parse_sale_line(&line) {
-                Ok(s) => return Ok(Some(s)),
+                Ok(s) => return Ok(Some(Event::Sale(s))),
                 Err(e) => self.pending_garbage = Some(e.to_string()),
             }
         }
     }
 
-    fn report(&mut self, sale: &RegisterSale, outcome: &Outcome) -> Result<()> {
-        let l = format_outcome(sale, outcome);
-        self.write_line(&l)
+    fn report(&mut self, sale: &RegisterSale, outcome: &Outcome, _: Option<&CashierWarning>) -> Result<bool> {
+        self.write_line(&format_outcome(sale, outcome)).map(|()| true)
+    }
+
+    /// The line protocol has no echo request, so there is nothing to answer.
+    fn report_check(&mut self, _: &Result<Check>) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -154,10 +162,10 @@ mod tests {
         let mut out = Vec::new();
         {
             let mut link = LineLink::new(input, &mut out);
-            let s = link.next_sale().unwrap().unwrap();
+            let Some(Event::Sale(s)) = link.next().unwrap() else { panic!() };
             assert_eq!(s.celk_trzba.to_string(), "-121.00");
-            link.report(&s, &Outcome::Queued { reason: "offline".into() }).unwrap();
-            assert!(link.next_sale().unwrap().is_none());
+            link.report(&s, &Outcome::Queued { reason: "offline".into() }, None).unwrap();
+            assert!(link.next().unwrap().is_none());
         }
         let out = String::from_utf8(out).unwrap();
         assert!(out.starts_with("INVALID||"));

@@ -8,6 +8,49 @@ use crate::client::{PLAYGROUND_URL, PRODUCTION_URL};
 use crate::error::{Error, Result};
 use crate::model::{RegisterIdentity, validate_eic, validate_ident};
 
+/// Which EET server gets the sales.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum Environment {
+    Playground,
+    Production,
+    /// Another https address (tests).
+    Url(String),
+}
+
+impl Environment {
+    pub fn url(&self) -> &str {
+        match self {
+            Environment::Playground => PLAYGROUND_URL,
+            Environment::Production => PRODUCTION_URL,
+            Environment::Url(u) => u,
+        }
+    }
+}
+
+impl TryFrom<String> for Environment {
+    type Error = String;
+
+    fn try_from(s: String) -> std::result::Result<Self, String> {
+        match s.as_str() {
+            "playground" => Ok(Environment::Playground),
+            "production" => Ok(Environment::Production),
+            u if u.starts_with("https://") => Ok(Environment::Url(s)),
+            o => Err(format!("environment must be playground, production or an https URL, not '{o}'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkKind {
+    /// QMP 2000 CZ, box protocol on a serial device.
+    Quorion,
+    /// Text protocol on stdin/stdout, for tests.
+    #[default]
+    Line,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -30,7 +73,7 @@ pub struct Config {
 
     /// "playground", "production", or a full URL. Required: a missing line
     /// must not silently send real sales to the test server.
-    pub environment: String,
+    pub environment: Environment,
     /// Response time limit in milliseconds (law: at least 2000).
     #[serde(default = "default_timeout")]
     pub timeout_ms: u64,
@@ -47,10 +90,9 @@ pub struct Config {
     #[serde(default = "default_offline_warning")]
     pub offline_warning_minutes: u64,
 
-    /// How the register is connected: "quorion" (QMP 2000 CZ, box protocol on a
-    /// serial device) or "line" (text protocol on stdin/stdout, for tests).
-    #[serde(default = "default_link")]
-    pub register_link: String,
+    /// How the register is connected: "quorion" or "line".
+    #[serde(default)]
+    pub register_link: LinkKind,
     /// Serial device of the register: USB = "/dev/ttyACM0", RS232 adapter = "/dev/ttyUSB0" or "/dev/serial0".
     /// A /dev/ttyACMn value also finds the register under another ttyACM number
     /// after a USB replug (see `quorion::open_register`).
@@ -72,9 +114,6 @@ fn default_retry() -> u64 {
 }
 fn default_offline_warning() -> u64 {
     60
-}
-fn default_link() -> String {
-    "line".into()
 }
 fn default_device() -> String {
     "/dev/ttyACM0".into()
@@ -112,25 +151,7 @@ impl Config {
         if self.timeout_ms < 2000 {
             return Err(Error::Config("timeout_ms must be at least 2000 (§ 19 ZoET)".into()));
         }
-        self.url()?;
-        if !matches!(self.register_link.as_str(), "quorion" | "line") {
-            return Err(Error::Config(format!(
-                "register_link must be \"quorion\" or \"line\", not '{}'",
-                self.register_link
-            )));
-        }
         Ok(())
-    }
-
-    pub fn url(&self) -> Result<String> {
-        match self.environment.as_str() {
-            "playground" => Ok(PLAYGROUND_URL.into()),
-            "production" => Ok(PRODUCTION_URL.into()),
-            u if u.starts_with("https://") => Ok(u.into()),
-            o => Err(Error::Config(format!(
-                "environment must be playground, production or an https URL, not '{o}'"
-            ))),
-        }
     }
 
     pub fn timeout(&self) -> Duration {

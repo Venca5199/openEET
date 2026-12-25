@@ -14,6 +14,8 @@ pub enum Error {
     Response(String),
     #[error("config: {0}")]
     Config(String),
+    #[error("spool: {0}")]
+    Spool(#[from] crate::spool::OpenError),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }

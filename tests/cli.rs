@@ -97,6 +97,24 @@ fn offline_sale_is_kept_and_shown() {
     assert!(stdout(&o).starts_with("0 sale(s)"), "{}", stdout(&o));
 }
 
+/// While the service holds the spool, commands that would change it refuse,
+/// and nothing is sent: a sale that cannot be stored could be lost.
+#[test]
+fn commands_refuse_beside_the_running_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), &dead_endpoint());
+    let service = openeet::spool::Spool::open(&dir.path().join("spool")).unwrap();
+    for args in [&["sale", "900", "50"][..], &["retry"], &["requeue"]] {
+        let o = openeet(&cfg, args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {}", stdout(&o));
+        assert!(stderr(&o).contains("stop openeet"), "{args:?}: {}", stderr(&o));
+    }
+    let o = openeet(&cfg, &["status"]);
+    assert!(stdout(&o).contains("in use by the running service"), "{}", stdout(&o));
+    drop(service);
+    assert!(openeet(&cfg, &["sale", "900", "50"]).status.success());
+}
+
 /// `check` uses verification mode and never queues anything.
 #[test]
 fn check_without_server_queues_nothing() {
@@ -104,7 +122,7 @@ fn check_without_server_queues_nothing() {
     let cfg = config(dir.path(), &dead_endpoint());
     let o = openeet(&cfg, &["check"]);
     assert!(o.status.success(), "{}", stderr(&o));
-    assert!(stdout(&o).starts_with("QUEUED"), "{}", stdout(&o));
+    assert!(stdout(&o).starts_with("NO ANSWER"), "{}", stdout(&o));
     assert_eq!(spool_files(dir.path()), 0);
 }
 

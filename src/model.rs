@@ -104,7 +104,7 @@ pub struct RegisterSale {
     pub cerp_zuct: Option<Amount>,
 }
 
-/// The Data part of an EET message, fully resolved and validated.
+/// The Data part of an EET message, fully resolved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaleData {
     pub eic_popl: String,
@@ -113,8 +113,7 @@ pub struct SaleData {
     pub id_jednotky: u32,
     pub id_pokl: String,
     pub porad_cis: String,
-    /// Already formatted as `YYYY-MM-DDThh:mm:ss±hh:mm`.
-    pub dat_trzby: String,
+    pub dat_trzby: DateTime<FixedOffset>,
     pub celk_trzba: Amount,
     pub urceno_cerp_zuct: Option<Amount>,
     pub cerp_zuct: Option<Amount>,
@@ -122,7 +121,6 @@ pub struct SaleData {
 
 impl SaleData {
     pub fn new(identity: &RegisterIdentity, sale: &RegisterSale) -> Result<Self> {
-        let dat_trzby = format_datetime(&prague_time(sale.dat_trzby)?);
         let data = SaleData {
             eic_popl: identity.eic_popl.clone(),
             eic_poverujiciho: identity.eic_poverujiciho.clone(),
@@ -130,26 +128,15 @@ impl SaleData {
             id_jednotky: identity.id_jednotky,
             id_pokl: sale.id_pokl.clone().unwrap_or_else(|| identity.id_pokl.clone()),
             porad_cis: sale.porad_cis.clone(),
-            dat_trzby,
+            dat_trzby: prague_time(sale.dat_trzby)?,
             celk_trzba: sale.celk_trzba,
             urceno_cerp_zuct: sale.urceno_cerp_zuct,
             cerp_zuct: sale.cerp_zuct,
         };
-        data.validate()?;
+        // The identity was checked when the settings were loaded.
+        validate_ident(&data.id_pokl, 20, "id_pokl")?;
+        validate_ident(&data.porad_cis, 25, "porad_cis")?;
         Ok(data)
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        validate_eic(&self.eic_popl, "eic_popl")?;
-        if let Some(e) = &self.eic_poverujiciho {
-            validate_eic(e, "eic_poverujiciho")?;
-        }
-        if !(1..=999_999_999).contains(&self.id_jednotky) {
-            return Err(Error::Invalid("id_jednotky must be 1–999999999".into()));
-        }
-        validate_ident(&self.id_pokl, 20, "id_pokl")?;
-        validate_ident(&self.porad_cis, 25, "porad_cis")?;
-        Ok(())
     }
 }
 

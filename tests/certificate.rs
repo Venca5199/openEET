@@ -14,7 +14,7 @@ use openssl::x509::{X509, X509NameBuilder};
 use openeet::cert::CashierCert;
 use openeet::client::{PostResult, Transport};
 use openeet::model::RegisterIdentity;
-use openeet::quorion::{STATUS_CERT_EXPIRED, echo_check};
+use openeet::quorion::{STATUS_CERT_EXPIRED, echo_for};
 use openeet::service::EetService;
 use openeet::spool::Spool;
 
@@ -92,7 +92,7 @@ fn days_left_and_eic() {
 fn echo_with_expired_certificate_is_995() {
     let cert = CashierCert::from_p12_der(&p12(-400, -2, "pw"), "pw").unwrap();
     let t = Recorder::default();
-    let e = echo_check(&service(cert, &t));
+    let e = echo_for(&service(cert, &t).check_setup());
     assert_eq!(e.status, STATUS_CERT_EXPIRED);
     assert_eq!(e.status, 995);
     assert_eq!(e.text, vec!["Certifikat vyprsel".to_string()]);
@@ -108,7 +108,7 @@ fn echo_sends_one_verification_message() {
     *t.answer.lock().unwrap() = Some(PostResult::Body(
         r#"<Odpoved xmlns="http://fs.gov.cz/eet/schema/v4"><Hlavicka/><Chyba kod="0" test="true">Datova zprava evidovane trzby v overovacim modu odeslani byla zpracovana</Chyba></Odpoved>"#.into(),
     ));
-    let e = echo_check(&service(cert, &t));
+    let e = echo_for(&service(cert, &t).check_setup());
     assert_eq!(e.status, 0, "{e:?}");
     let sent = t.sent.lock().unwrap();
     assert_eq!(sent.len(), 1);
@@ -121,7 +121,7 @@ fn echo_sends_one_verification_message() {
 fn echo_without_server_is_999() {
     let cert = CashierCert::from_p12_der(&p12(-1, 300, "pw"), "pw").unwrap();
     let t = Recorder::default();
-    let e = echo_check(&service(cert, &t));
+    let e = echo_for(&service(cert, &t).check_setup());
     assert_eq!(e.status, 999);
     assert!(e.text[0].starts_with("EET server nedostupny"), "{:?}", e.text);
 }

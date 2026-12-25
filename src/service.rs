@@ -1,20 +1,20 @@
 //! Records sales: sign, send, interpret the answer, resend later.
 //!
-//! Nothing is written to disk for a sale that is confirmed on the first try.
-//! Only unconfirmed sales go to the [`Spool`] (see there for why).
+//! Every sale is in the [`Spool`] from before its first send until EET has it
+//! and the register knows it.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Utc};
 
 use crate::cert::CashierCert;
 use crate::client::{PostResult, Transport};
 use crate::error::Result;
 use crate::message::{Header, build_signed_request, new_header};
-use crate::model::{RegisterIdentity, RegisterSale, SaleData};
+use crate::model::{Amount, RegisterIdentity, RegisterSale, SaleData, format_datetime};
 use crate::response::{Reply, Warning, error_code_meaning, parse_reply};
-use crate::spool::{Entry, Spool, State, sale_key};
+use crate::spool::{Entry, Pok, Receipt, Spool, State, is_repeat, sale_key};
 
 /// Hours within which an unconfirmed sale must be delivered (§ 20 ZoET).
 pub const RESEND_LIMIT_HOURS: i64 = 48;
@@ -32,10 +32,37 @@ pub enum Outcome {
     Queued { reason: String },
     /// Rejected by the server; needs attention (certificate, data, config).
     Rejected { code: i32, text: String },
-    /// Verification mode only: the server found the message valid (code 0).
-    Verified { warnings: Vec<Warning> },
     /// The register sent data that cannot be put into an EET message.
     Invalid { text: String },
+}
+
+impl Ledger {
+    /// EET has the sale and the register knows: nothing left to do.
+    fn finish(&mut self, data: SaleData, pok: Pok) {
+        if let Err(e) = self.spool.remove(&sale_key(&data)) {
+            log::error!("cannot delete confirmed sale {}: {e}", data.porad_cis);
+        }
+        self.recent.push_back(Confirmed { data, pok });
+        if self.recent.len() > RECENT_CONFIRMED {
+            self.recent.pop_front();
+        }
+    }
+
+    fn store(&mut self, entry: Entry, asker: Asker) {
+        match asker {
+            Asker::Register => self.spool.put_in_memory(entry),
+            Asker::Background => self.save(entry),
+        }
+    }
+
+    /// Selling goes on when the disk write fails: the sale stays in memory and
+    /// the cashier gets a warning.
+    fn save(&mut self, entry: Entry) {
+        let number = entry.data.porad_cis.clone();
+        if let Err(e) = self.spool.put(entry) {
+            log::error!("sale {number}: cannot save it, kept in memory only: {e}");
+        }
+    }
 }
 
 /// Result of one send attempt.
@@ -49,9 +76,57 @@ pub struct EetService {
     identity: RegisterIdentity,
     cert: CashierCert,
     transport: Box<dyn Transport>,
-    spool: Mutex<Spool>,
-    in_flight: Mutex<HashSet<String>>,
-    recent: Mutex<VecDeque<(String, String, bool)>>,
+    ledger: Mutex<Ledger>,
+}
+
+/// Result of a message in verification mode. It is never stored or resent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Check {
+    /// The server found the message valid.
+    Valid { warnings: Vec<Warning> },
+    Rejected { code: i32, text: String },
+    NoAnswer { reason: String },
+    /// Found before sending anything.
+    CertificateExpired,
+    /// The test sale itself cannot be put into an EET message.
+    Invalid { text: String },
+}
+
+/// Something the cashier should know; the sale goes on. The register driver
+/// writes the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CashierWarning {
+    /// Unsent sales are not safe on disk (partition missing, read-only, full, damaged).
+    Storage,
+    /// So many sale files cannot be read and need a person.
+    CorruptSales(usize),
+    /// Sales have been waiting too long.
+    Offline { count: usize, oldest: chrono::Duration },
+}
+
+/// Everything openeet knows about sales. One lock covers it, so a sale is
+/// always seen as either unsent, being sent or confirmed.
+struct Ledger {
+    spool: Spool,
+    /// Keys of sales whose message is on the way right now.
+    in_flight: HashSet<String>,
+    recent: VecDeque<Confirmed>,
+}
+
+struct Confirmed {
+    data: SaleData,
+    pok: Pok,
+}
+
+/// A sale the register is waiting to hear about, see [`EetService::told`].
+#[must_use = "report whether the register took the answer"]
+pub struct Ticket(Option<String>);
+
+/// Who asked for a send, and so who gets the answer.
+#[derive(Clone, Copy, PartialEq)]
+enum Asker {
+    Register,
+    Background,
 }
 
 impl EetService {
@@ -73,9 +148,7 @@ impl EetService {
             identity,
             cert,
             transport,
-            spool: Mutex::new(spool),
-            in_flight: Mutex::new(HashSet::new()),
-            recent: Mutex::new(VecDeque::new()),
+            ledger: Mutex::new(Ledger { spool, in_flight: HashSet::new(), recent: VecDeque::new() }),
         })
     }
 
@@ -88,114 +161,159 @@ impl EetService {
     }
 
     pub fn with_spool<T>(&self, f: impl FnOnce(&mut Spool) -> T) -> T {
-        let mut s = self.spool.lock().expect("spool lock poisoned");
-        f(&mut s)
+        f(&mut self.ledger().spool)
     }
 
-    /// Records a sale coming from the register.
+    fn ledger(&self) -> MutexGuard<'_, Ledger> {
+        self.ledger.lock().expect("ledger lock poisoned")
+    }
+
+    /// Records a sale whose receipt is finished right away.
     pub fn record(&self, sale: &RegisterSale) -> Outcome {
-        let data = match SaleData::new(&self.identity, sale) {
+        let (outcome, ticket) = self.record_for_register(sale);
+        self.told(ticket, &outcome, true);
+        outcome
+    }
+
+    /// Records a sale and leaves its receipt open until [`EetService::told`]
+    /// says that the register took the answer. If it never did, it will report
+    /// the sale again.
+    pub fn record_for_register(&self, sale: &RegisterSale) -> (Outcome, Ticket) {
+        let mut data = match SaleData::new(&self.identity, sale) {
             Ok(d) => d,
-            Err(e) => return Outcome::Invalid { text: e.to_string() },
+            Err(e) => return (Outcome::Invalid { text: e.to_string() }, Ticket(None)),
         };
-        let key = sale_key(&data);
-
-        // The register repeated a sale we already handled.
-        if let Some((_, pok, test)) = self.recent.lock().unwrap().iter().find(|(k, _, _)| *k == key) {
-            return Outcome::Confirmed { pok: pok.clone(), test: *test, warnings: vec![] };
-        }
-        let known = self.with_spool(|s| s.get(&key).cloned());
-        // Known and not confirmed yet (pending, or rejected earlier): send it
-        // again now. A rejected sale blocks the register (status 997), the
-        // cashier retries it after fixing the cause, so it must really be resent.
-        if known.is_some() {
-            return self.send_pending(&key);
-        }
-
-        if !self.in_flight.lock().unwrap().insert(key.clone()) {
-            return Outcome::Queued { reason: "already being sent".into() };
-        }
-        // Saved before the first send, so a power cut during sending cannot lose
-        // it; deleted again once the POK arrives. attempts = 1 because the
-        // message may reach EET even if we never see the answer: a leftover is
-        // then resent with prvni_zaslani=false.
-        let pre = Entry {
-            data: data.clone(),
-            state: State::Pending,
-            attempts: 1,
-            last_error_code: None,
-            last_error: Some("sending".into()),
-        };
-        if let Err(e) = self.with_spool(|s| s.put(pre)) {
-            // Selling goes on (kept in memory); the cashier gets a warning.
-            log::error!("sale {}: cannot save it before sending, kept in memory only: {e}", data.porad_cis);
-        }
-        let attempt = self.attempt(&data, true, 1);
-        let outcome = self.settle(&key, data, 1, attempt);
-        self.in_flight.lock().unwrap().remove(&key);
-        outcome
-    }
-
-    /// Resends one sale from the spool.
-    pub fn send_pending(&self, key: &str) -> Outcome {
-        if !self.in_flight.lock().unwrap().insert(key.to_string()) {
-            return Outcome::Queued { reason: "already being sent".into() };
-        }
-        let outcome = match self.with_spool(|s| s.get(key).cloned()) {
-            None => Outcome::Invalid { text: format!("sale {key} is not in the spool") },
-            Some(e) => {
-                if let Some(h) = overdue_hours(&e.data.dat_trzby) {
-                    log::error!(
-                        "sale {} is {h} h old and still unconfirmed; the legal limit is {RESEND_LIMIT_HOURS} h",
-                        e.data.porad_cis
-                    );
-                }
-                let attempt = self.attempt(&e.data, e.attempts == 0, e.attempts + 1);
-                self.settle(key, e.data, e.attempts + 1, attempt)
+        let confirmed = |p: &Pok| Outcome::Confirmed { pok: p.code.clone(), test: p.test, warnings: vec![] };
+        let entry = {
+            let mut l = self.ledger();
+            if let Some(c) = l.recent.iter().rev().find(|c| is_repeat(&c.data, Receipt::Issued, &data)) {
+                return (confirmed(&c.pok), Ticket(None));
             }
-        };
-        self.in_flight.lock().unwrap().remove(key);
-        outcome
-    }
-
-    /// Applies an attempt's result to the spool and turns it into an Outcome.
-    fn settle(&self, key: &str, data: SaleData, attempts: u32, attempt: Attempt) -> Outcome {
-        let store = |state, code: Option<i32>, text: &str| -> Option<Outcome> {
+            let known = l.spool.find_repeated(&data).cloned();
+            match &known {
+                Some(Entry { pok: Some(pok), data, .. }) => {
+                    return (confirmed(pok), Ticket(Some(sale_key(data))));
+                }
+                // EET does not have it, so the settings may have been corrected
+                // since. The first time stays, only for the stored sale's sake.
+                Some(k) if k.state == State::Rejected => data.dat_trzby = k.data.dat_trzby,
+                // EET may have it: anything changed would make it another sale.
+                Some(k) => data = k.data.clone(),
+                None => {}
+            }
+            let key = sale_key(&data);
+            if l.in_flight.contains(&key) {
+                return (Outcome::Queued { reason: "already being sent".into() }, Ticket(Some(key)));
+            }
+            // Saved before the send, so a power cut during sending cannot lose it.
+            // This attempt is already counted, because EET may get the message even
+            // if we never see the answer: a leftover is then resent with
+            // prvni_zaslani=false.
             let entry = Entry {
-                data: data.clone(),
-                state,
-                attempts,
-                last_error_code: code,
-                last_error: Some(text.to_string()),
+                data,
+                state: State::Pending,
+                attempts: known.map_or(0, |k| k.attempts) + 1,
+                receipt: Receipt::Open,
+                last_error_code: None,
+                last_error: Some("sending".into()),
+                pok: None,
             };
-            match self.with_spool(|s| s.put(entry)) {
-                Ok(()) => None,
-                Err(e) => {
-                    log::error!("cannot save unsent sale {} (kept in memory only): {e}", data.porad_cis);
-                    None
-                }
-            }
+            l.in_flight.insert(key);
+            l.save(entry.clone());
+            entry
         };
+        let ticket = Ticket(Some(sale_key(&entry.data)));
+        (self.send(entry, Asker::Register), ticket)
+    }
+
+    /// Stores what the register knows about a recorded sale: `outcome` is the
+    /// answer sent to it, `taken` whether it took the whole answer.
+    pub fn told(&self, ticket: Ticket, outcome: &Outcome, taken: bool) {
+        let Some(key) = ticket.0 else { return };
+        let mut l = self.ledger();
+        // The background may have changed the state since the answer.
+        let Some(mut entry) = l.spool.get(&key).cloned() else { return };
+        if !taken {
+            log::warn!(
+                "sale {}: the register did not take the answer, expecting the receipt to be paid again",
+                entry.data.porad_cis
+            );
+        }
+        // After an error the receipt stays open even when the register heard it.
+        if taken && matches!(outcome, Outcome::Confirmed { .. } | Outcome::Queued { .. }) {
+            if let Some(pok) = entry.pok {
+                return l.finish(entry.data, pok);
+            }
+            entry.receipt = Receipt::Issued;
+        }
+        l.save(entry);
+    }
+
+    /// Resends one sale from the spool; None if it no longer waits for that
+    /// (settled in the meantime).
+    fn resend(&self, key: &str) -> Option<Outcome> {
+        let mut entry = {
+            let mut l = self.ledger();
+            if l.in_flight.contains(key) {
+                return Some(Outcome::Queued { reason: "already being sent".into() });
+            }
+            let e = l.spool.get(key).filter(|e| e.state == State::Pending)?.clone();
+            l.in_flight.insert(key.to_string());
+            e
+        };
+        if let Some(h) = overdue_hours(&entry.data.dat_trzby) {
+            log::error!(
+                "sale {} is {h} h old and still unconfirmed; the legal limit is {RESEND_LIMIT_HOURS} h",
+                entry.data.porad_cis
+            );
+        }
+        entry.attempts += 1;
+        Some(self.send(entry, Asker::Background))
+    }
+
+    /// Sends a sale marked as in flight (`entry.attempts` includes this send)
+    /// and stores the result. For the register, [`EetService::told`] writes it to
+    /// the disk, so that each sale costs only one write and one delete.
+    fn send(&self, mut entry: Entry, asker: Asker) -> Outcome {
+        let attempt = self.attempt(&entry.data, entry.attempts == 1, entry.attempts);
+        let key = sale_key(&entry.data);
+        let mut l = self.ledger();
+        l.in_flight.remove(&key);
+        // May have changed during the send (the register repeated the sale).
+        if let Some(now) = l.spool.get(&key) {
+            entry.receipt = now.receipt;
+        }
+        let number = entry.data.porad_cis.clone();
         match attempt {
             Attempt::Confirmed { pok, test, warnings } => {
-                if let Err(e) = self.with_spool(|s| s.remove(key)) {
-                    log::error!("cannot delete confirmed sale {}: {e}", data.porad_cis);
+                let received = Pok { code: pok.clone(), test };
+                if asker == Asker::Background && entry.receipt == Receipt::Issued {
+                    l.finish(entry.data, received);
+                } else {
+                    entry.state = State::Confirmed;
+                    entry.pok = Some(received);
+                    entry.last_error_code = None;
+                    entry.last_error = None;
+                    l.store(entry, asker);
                 }
-                let mut r = self.recent.lock().unwrap();
-                r.push_back((key.to_string(), pok.clone(), test));
-                if r.len() > RECENT_CONFIRMED {
-                    r.pop_front();
-                }
-                log::info!("sale {}: confirmed, POK {pok}", data.porad_cis);
+                log::info!("sale {number}: confirmed, POK {pok}");
                 Outcome::Confirmed { pok, test, warnings }
             }
             Attempt::Retry { code, reason } => {
-                log::warn!("sale {}: not confirmed ({reason}), will resend", data.porad_cis);
-                store(State::Pending, code, &reason).unwrap_or(Outcome::Queued { reason })
+                log::warn!("sale {number}: not confirmed ({reason}), will resend");
+                entry.state = State::Pending;
+                entry.last_error_code = code;
+                entry.last_error = Some(reason.clone());
+                l.store(entry, asker);
+                Outcome::Queued { reason }
             }
             Attempt::Reject { code, text } => {
-                log::error!("sale {}: rejected with error {code}: {text}", data.porad_cis);
-                store(State::Rejected, Some(code), &text).unwrap_or(Outcome::Rejected { code, text })
+                log::error!("sale {number}: rejected with error {code}: {text}");
+                entry.state = State::Rejected;
+                entry.last_error_code = Some(code);
+                entry.last_error = Some(text.clone());
+                l.store(entry, asker);
+                Outcome::Rejected { code, text }
             }
         }
     }
@@ -246,25 +364,44 @@ impl EetService {
 
     /// Sends a sale in verification mode (`overeni=true`). Nothing is stored
     /// here or at the tax administration; use it to check setup and certificate.
-    pub fn verify(&self, sale: &RegisterSale) -> Result<Outcome> {
+    pub fn verify(&self, sale: &RegisterSale) -> Result<Check> {
         let data = match SaleData::new(&self.identity, sale) {
             Ok(d) => d,
-            Err(e) => return Ok(Outcome::Invalid { text: e.to_string() }),
+            Err(e) => return Ok(Check::Invalid { text: e.to_string() }),
         };
         let header = new_header(true, true);
         log::info!("{}", describe_send("check", 1, &header, &data));
         let req = build_signed_request(&self.cert, &header, &data)?;
         Ok(match self.transport.post(&req.xml) {
-            PostResult::NoAnswer(why) => Outcome::Queued { reason: why },
+            PostResult::NoAnswer(reason) => Check::NoAnswer { reason },
             PostResult::Body(b) => match parse_reply(&b)? {
-                Reply::Error { code: 0, warnings, .. } => Outcome::Verified { warnings },
-                Reply::Error { code, text, .. } => Outcome::Rejected { code, text },
-                Reply::Fault { text, server: true } => Outcome::Queued { reason: text },
-                Reply::Fault { text, server: false } => Outcome::Rejected { code: SOAP_FAULT, text },
-                Reply::Confirmed { pok, test, warnings, .. } => {
-                    Outcome::Confirmed { pok, test, warnings }
+                Reply::Error { code: 0, warnings, .. } => Check::Valid { warnings },
+                Reply::Error { code, text, .. } => Check::Rejected { code, text },
+                Reply::Fault { text, server: true } => Check::NoAnswer { reason: text },
+                Reply::Fault { text, server: false } => Check::Rejected { code: SOAP_FAULT, text },
+                Reply::Confirmed { pok, warnings, .. } => {
+                    log::warn!("EET recorded a message sent in verification mode, POK {pok}");
+                    Check::Valid { warnings }
                 }
             },
+        })
+    }
+
+    /// Tests the whole way to EET, as the register's echo test wants it: the
+    /// certificate and one message in verification mode.
+    pub fn check_setup(&self) -> Result<Check> {
+        if let Ok(d) = self.cert.days_left()
+            && d < 0
+        {
+            return Ok(Check::CertificateExpired);
+        }
+        self.verify(&RegisterSale {
+            porad_cis: format!("ECHO{}", Utc::now().timestamp()),
+            dat_trzby: Utc::now().with_timezone(&chrono_tz::Europe::Prague).naive_local(),
+            celk_trzba: Amount::from_halere(100).expect("1.00 is a valid amount"),
+            id_pokl: None,
+            urceno_cerp_zuct: None,
+            cerp_zuct: None,
         })
     }
 
@@ -274,46 +411,37 @@ impl EetService {
             let times: Vec<_> = s
                 .entries()
                 .filter(|(_, e)| e.state == State::Pending)
-                .filter_map(|(_, e)| DateTime::parse_from_rfc3339(&e.data.dat_trzby).ok())
+                .map(|(_, e)| e.data.dat_trzby)
                 .collect();
             let oldest = times.iter().min()?;
             Some((times.len(), Utc::now() - oldest.with_timezone(&Utc)))
         })
     }
 
-    /// Non-blocking warning for the register's display on each payment:
-    /// unsent sales not safe on disk (partition missing, read-only, full,
-    /// damaged) or unreadable sale files
-    /// (always), or the offline warning when `offline`
-    /// is set and sales have waited longer than that.
-    pub fn register_warning(&self, offline: Option<chrono::Duration>) -> Option<String> {
+    /// Warning for the cashier at each payment: storage trouble always, unsent
+    /// sales once the oldest has waited longer than `offline_limit` (None = never).
+    pub fn register_warning(&self, offline_limit: Option<chrono::Duration>) -> Option<CashierWarning> {
         let (storage, corrupt) = self.with_spool(|s| (s.storage_problem(), s.corrupt()));
         if storage.is_some() {
-            return Some("EET: chyba ulozeni dat na RPi (datovy oddil). Zavolejte servis.".into());
+            return Some(CashierWarning::Storage);
         }
         if corrupt > 0 {
-            return Some(format!("EET: {corrupt} poskozenych zaznamu trzeb na RPi. Zavolejte servis."));
+            return Some(CashierWarning::CorruptSales(corrupt));
         }
-        self.offline_warning(offline?)
-    }
-
-    /// Text for the cashier when sales have been waiting longer than `limit`.
-    pub fn offline_warning(&self, limit: chrono::Duration) -> Option<String> {
-        let (n, age) = self.unsent_summary()?;
-        if age < limit {
-            return None;
-        }
-        let age = if age.num_hours() >= 1 {
-            format!("{} h", age.num_hours())
-        } else {
-            format!("{} min", age.num_minutes())
-        };
-        Some(format!("EET OFFLINE: {n} neodeslanych, nejstarsi {age}. Zkontrolujte internet."))
+        let limit = offline_limit?;
+        let (count, oldest) = self.unsent_summary()?;
+        (oldest >= limit).then_some(CashierWarning::Offline { count, oldest })
     }
 
     /// Resends every pending sale once. Returns (confirmed, still pending, rejected).
     pub fn retry_pending(&self) -> Result<(usize, usize, usize)> {
-        let keys = self.with_spool(|s| s.pending_keys());
+        let keys = {
+            let mut l = self.ledger();
+            let Ledger { spool, recent, .. } = &mut *l;
+            spool.sync(|e| recent.iter().any(|c| is_repeat(&e.data, e.receipt, &c.data)));
+            spool.forget_old_confirmed(Utc::now());
+            spool.pending_keys()
+        };
         let (mut ok, mut wait, mut bad) = (0, 0, 0);
         let total = keys.len();
         // One sale that keeps failing must not hold back all the others, so a
@@ -321,7 +449,8 @@ impl EetService {
         // network down; don't hammer it).
         let mut failed_in_row = 0;
         for (i, key) in keys.iter().enumerate() {
-            match self.send_pending(key) {
+            let Some(outcome) = self.resend(key) else { continue };
+            match outcome {
                 Outcome::Confirmed { .. } => {
                     ok += 1;
                     failed_in_row = 0;
@@ -356,7 +485,7 @@ pub fn describe_send(mode: &str, attempt: u32, h: &Header, d: &SaleData) -> Stri
         d.id_jednotky,
         d.id_pokl,
         d.porad_cis,
-        d.dat_trzby,
+        format_datetime(&d.dat_trzby),
         d.celk_trzba,
     );
     if let Some(e) = &d.eic_poverujiciho {
@@ -386,16 +515,14 @@ pub fn is_retryable(code: i32) -> bool {
 }
 
 /// Hours since the sale if it is older than the legal resend limit.
-fn overdue_hours(dat_trzby: &str) -> Option<i64> {
-    let t = DateTime::parse_from_rfc3339(dat_trzby).ok()?;
-    let h = (Utc::now() - t.with_timezone(&Utc)).num_hours();
+fn overdue_hours(dat_trzby: &DateTime<FixedOffset>) -> Option<i64> {
+    let h = (Utc::now() - dat_trzby.with_timezone(&Utc)).num_hours();
     (h >= RESEND_LIMIT_HOURS).then_some(h)
 }
 
 #[cfg(test)]
 mod describe_tests {
     use super::*;
-    use crate::model::Amount;
 
     #[test]
     fn send_line_shows_mode_and_filled_fields_only() {
@@ -412,7 +539,7 @@ mod describe_tests {
             id_jednotky: 11,
             id_pokl: "L0001".into(),
             porad_cis: "137062".into(),
-            dat_trzby: "2026-12-15T18:00:00+01:00".into(),
+            dat_trzby: "2026-12-15T18:00:00+01:00".parse().unwrap(),
             celk_trzba: Amount::from_halere(13700).unwrap(),
             urceno_cerp_zuct: None,
             cerp_zuct: None,

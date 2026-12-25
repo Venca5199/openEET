@@ -12,8 +12,9 @@ jobs:
           components: clippy
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-      - run: shellcheck tools/rpi/openeet-rpi.sh tests/rpi_wifi.sh
+      - run: shellcheck tools/rpi/openeet-rpi.sh tests/rpi_wifi.sh tests/rpi_apply.sh
       - run: bash tests/rpi_wifi.sh
+      - run: bash tests/rpi_apply.sh
       - name: Independent C14N + XSD check
         run: |
           pip install lxml
@@ -39,6 +40,6 @@ jobs:
           {
             echo '### Test coverage (lines)'
             echo '```'
-            grep -E '^(Filename|[a-z_]+\.rs|TOTAL)' /tmp/cov.txt | awk '{printf "%-14s %s\n", $1, $10}'
+            grep -E '^(Filename|[a-z_/]+\.rs|TOTAL)' /tmp/cov.txt | awk '{printf "%-14s %s\n", $1, $10}'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

@@ -51,8 +51,10 @@ Soubor `tests/register_flow.rs` (RF), případně `src/response.rs` (R), `tests/
 
 | Situace | openeet | Pokladna dostane | Test |
 |---|---|---|---|
-| pokladna pošle znovu zamítnutou účtenku (po CLEAR) | pošle ji znovu do EET | podle nové odpovědi | S `register_retry_of_rejected_sale_is_sent_again` |
-| pokladna pošle znovu potvrzenou účtenku | neposílá, vrátí stejný POK | `001=0`, `002=POK` | S `repeated_sale_is_not_sent_twice` |
+| pokladna pošle znovu zamítnutou účtenku (po CLEAR), i po restartu openeet | pošle ji znovu do EET s původním časem tržby a aktuálním nastavením | podle nové odpovědi | S `register_retry_of_rejected_sale_is_sent_again`, `receipt_paid_again_after_restart_is_one_sale`, `receipt_paid_again_uses_the_corrected_settings` |
+| výpadek proudu během odesílání, pak stejná účtenka znovu | jedna tržba s původním časem | podle nové odpovědi | S `receipt_paid_again_after_power_cut_is_one_sale` |
+| pokladna pošle znovu potvrzenou účtenku (stejné číslo a částka do 6 hodin, bez restartu openeet) | neposílá, vrátí stejný POK | `001=0`, `002=POK` | S `repeated_sale_is_not_sent_twice` |
+| pokladna nepřevzala odpověď (odpojený kabel, vypnutá pokladna) nebo se zablokovaná účtenka doodeslala na pozadí, účtenka se platí znovu kdykoli později, i po restartu | už potvrzenou neposílá, POK si drží ve `spool/confirmed/` (nejdéle 7 dní); nepotvrzenou pošle s původním časem | `001=0`, `002=POK` | S `lost_answer_is_repeated_the_next_day`, `blocked_receipt_confirmed_in_background_is_one_sale` |
 | neodeslaná tržba starší než `offline_warning_minutes` | | `101=90` + „EET OFFLINE: …“ u každé platby | S `offline_warning_after_limit`, RF `offline_warning_and_eet_warning_together` |
 | nejde zapsat do `spool/` (oddíl chybí, jen pro čtení, plný, poškozený) nebo spool je v RAM | pošle normálně, neodeslanou drží v paměti | podle odpovědi EET + `101` „EET: chyba ulozeni dat na RPi …“ u každé platby | S `sale_is_saved_before_sending_and_sold_with_warning_without_storage`, `spool_in_ram_sells_with_a_warning` |
 | chybná data z pokladny (číslo účtenky, částka) | neposílá | `997` „Chybna data: …“ | RF `invalid_register_data_blocks`, S `invalid_register_data_is_refused` |
@@ -87,7 +89,7 @@ server spuštěný v testu (bez TLS; https se ověřuje ručně proti Playground
 Celý program (`openeet run`) s pokladnou na skutečném terminálu (pseudo-tty místo `/dev/ttyACM0`):
 echo test, prodej offline, uložení na disk: `tests/cli.rs` `run_serves_the_register_on_a_tty`.
 Spojení s pokladnou (NAK, pokladna neodpovídá, useknutý požadavek, nepoužitelný požadavek, opakovaný řádek):
-testy v `src/quorion.rs`.
+testy v `src/quorion/link.rs`. Pokladna, která se odpojí a znovu připojí: `tests/bridge.rs`.
 
 ## Co openeet vědomě nekontroluje
 

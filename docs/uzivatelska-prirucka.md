@@ -91,7 +91,8 @@ RPi nemůže ukládat tržby na datový oddíl: oddíl se nepřipojil, je jen pr
 poškozený (vadná SD karta nebo USB flash). **Prodej normálně proběhne**, ale neodeslané tržby
 má openeet jen v paměti a při výpadku proudu by se ztratily.
 
-Varování se ukazuje při každém placení, dokud se oddíl neopraví.
+Varování se ukazuje při každém placení, dokud se oddíl neopraví. Když začne sám znovu fungovat,
+openeet tržby z paměti do minuty zapíše a varování zmizí. Jinak:
 
 1. Počkejte, až se neodeslané tržby odešlou. Restart nebo vypnutí RPi by je smazalo z paměti.
    Spusťte `sudo openeet-rpi log`. Dokud nějaká tržba čeká, přibývá v logu asi každou minutu
@@ -136,7 +137,7 @@ Pokladna ukáže chybu s kódem **997** a text, a prodej **nedokončí**. Účet
 | `Chybna data: …` | pokladna poslala tržbu, kterou nejde přečíst (chybí částka nebo číslo účtenky) | **CLEAR** a znovu zaplatit; když se opakuje, poslat log z RPi (kapitola 7). |
 
 Po chybě stiskněte **CLEAR** a zaplacení zopakujte. Stejná účtenka se pak odešle znovu,
-nevznikne nová tržba.
+nevznikne nová tržba (platí i po restartu RPi).
 
 ### Pokladna hlásí chybu logu / boxu a nedovolí prodat
 
@@ -197,7 +198,9 @@ při výpadku evidence se řiďte zákonem a pokyny Finanční správy.
 ## 6. Nastavení a certifikát
 
 Nastavení je v souboru `/data/openeet/openeet.toml`. Úprava nevyžaduje vypnutí ochrany:
-upravte soubor a spusťte `sudo systemctl restart openeet`.
+upravte soubor a spusťte `sudo openeet-rpi apply`. Příkaz nastavení zkontroluje, uloží ho i do
+záložní kopie na systémovém oddílu a restartuje openeet. Bez `apply` by se při poruše datového
+oddílu použilo staré nastavení, například testovací server.
 
 | Položka | Význam |
 |---|---|
@@ -214,10 +217,14 @@ vygenerujte nový certifikát a nahrajte ho:
 
 1. Nový `.p12` zkopírujte do `/data/openeet/` (např. jako `certifikat.p12`, přepsáním starého).
 2. Heslo k certifikátu uložte do `/data/openeet/heslo`.
-3. `sudo systemctl restart openeet` a echo test na pokladně (musí dát Echo OK).
+3. `sudo openeet-rpi apply` a echo test na pokladně (musí dát Echo OK).
 
-Tržby, které EET odmítl kvůli certifikátu, se po opravě znovu zařadí k odeslání příkazem
-(služba musí na chvíli stát, jinak `requeue` odmítne pracovat, aby se tržba neposlala dvakrát):
+Účtenky, které pokladna kvůli chybě 997 nedokončila, zaplaťte po opravě znovu na pokladně.
+Do EET jdou s původním časem, takže vznikne jen jedna tržba, i když jste mezitím restartovali RPi.
+
+Příkaz `requeue` potřebujete jen pro tržby, jejichž účtenka se vytiskla bez FIK a EET je odmítl
+až při pozdějším odeslání. Nedokončené účtenky vynechá a vypíše. Když chcete některou přesto
+odeslat, napište za `requeue` její číslo (služba musí na chvíli stát, jinak `requeue` odmítne pracovat, aby se tržba neposlala dvakrát):
 
 ```
 sudo systemctl stop openeet
