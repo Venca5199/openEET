@@ -14,9 +14,11 @@ pub fn serve(link: &mut dyn RegisterLink, svc: &EetService, offline_limit: Optio
     while let Some(event) = link.next()? {
         match event {
             Event::Sale(sale) => {
-                let outcome = svc.record(&sale);
+                let (outcome, ticket) = svc.record_for_register(&sale);
                 log::info!("{}", format_outcome(&sale, &outcome));
-                link.report(&sale, &outcome, svc.register_warning(offline_limit).as_ref())?;
+                let taken = link.report(&sale, &outcome, svc.register_warning(offline_limit).as_ref());
+                svc.told(ticket, &outcome, matches!(taken, Ok(true)));
+                taken?;
             }
             Event::Echo => link.report_check(&svc.check_setup())?,
         }

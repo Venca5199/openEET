@@ -113,8 +113,9 @@ impl<P: Read + Write> QuorionLink<P> {
         Ok(())
     }
 
-    /// Sends reply lines, each waiting for the register's ACK.
-    fn send_lines(&mut self, lines: &[String]) -> Result<()> {
+    /// Sends reply lines, each waiting for the register's ACK. Returns whether
+    /// the register took them all.
+    fn send_lines(&mut self, lines: &[String]) -> Result<bool> {
         for line in lines {
             log::debug!("quorion: box -> {line:?}");
             let payload = encode_cp1250(line);
@@ -133,10 +134,10 @@ impl<P: Read + Write> QuorionLink<P> {
             }
             if !acked {
                 log::error!("quorion: register does not answer, reply abandoned");
-                return Ok(());
+                return Ok(false);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Collects one request (lines up to `999`). Answers status polls by itself.
@@ -201,12 +202,13 @@ impl<P: Read + Write> RegisterLink for QuorionLink<P> {
         }
     }
 
-    fn report(&mut self, _: &RegisterSale, outcome: &Outcome, warning: Option<&CashierWarning>) -> Result<()> {
+    fn report(&mut self, _: &RegisterSale, outcome: &Outcome, warning: Option<&CashierWarning>) -> Result<bool> {
         self.send_lines(&reply_for(outcome, &self.info, warning))
     }
 
     fn report_check(&mut self, check: &Result<Check>) -> Result<()> {
-        self.send_lines(&echo_lines(&echo_for(check), &self.info))
+        self.send_lines(&echo_lines(&echo_for(check), &self.info))?;
+        Ok(())
     }
 }
 
@@ -521,7 +523,7 @@ mod tests {
             cerp_zuct: None,
         };
         let start = Instant::now();
-        link.report(&sale, &confirmed(), None).unwrap();
+        assert!(!link.report(&sale, &confirmed(), None).unwrap());
         assert!(start.elapsed() < ACK_TIMEOUT * (SEND_TRIES as u32 + 2));
         let sent = reg.replies();
         assert_eq!(sent.len(), 1 + SEND_TRIES, "{sent:?}");

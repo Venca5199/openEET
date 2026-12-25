@@ -197,7 +197,14 @@ fn real_main() -> Result<()> {
         Cmd::Sale { number, amount, time } => {
             // Without a working spool an unsent sale would be lost when the command ends.
             let svc = build(&cfg, Spool::open(&cfg.spool_dir)?)?;
-            print_outcome(&svc.record(&now_sale(&number, &amount, time.as_deref())?));
+            let outcome = svc.record(&now_sale(&number, &amount, time.as_deref())?);
+            print_outcome(&outcome);
+            if !matches!(outcome, Outcome::Confirmed { .. }) && svc.with_spool(|s| s.has_unsaved()) {
+                return Err(openeet::Error::Config(format!(
+                    "the sale was NOT stored and will not be sent again: cannot write to {}",
+                    cfg.spool_dir.display()
+                )));
+            }
             Ok(())
         }
         Cmd::Check { amount } => {

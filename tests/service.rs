@@ -536,3 +536,91 @@ fn storage_recovers_without_a_restart() {
     assert_eq!(json_files(&spool), 1);
     assert!(svc.register_warning(None).is_none());
 }
+
+/// The register did not take the answer, so the receipt stays open and is paid
+/// the next morning, here also after a restart. EET must get one sale.
+#[test]
+fn lost_answer_is_repeated_the_next_day() {
+    for first in [ok_reply(POK), PostResult::NoAnswer("down".into())] {
+        for restart in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let s = Script::default();
+            s.replies.lock().unwrap().extend([first.clone(), ok_reply(POK), ok_reply(POK)]);
+            let mut svc = service_on_disk(&s, dir.path());
+            let (outcome, ticket) = svc.record_for_register(&sale_at("7", "121", "2026-12-23T20:00:00"));
+            svc.told(ticket, &outcome, false);
+            if restart {
+                drop(svc);
+                svc = service_on_disk(&s, dir.path());
+            }
+            svc.retry_pending().unwrap();
+            let again = svc.record(&sale_at("7", "121", "2026-12-24T08:00:00"));
+            assert!(matches!(again, Outcome::Confirmed { pok, .. } if pok == POK));
+            assert!(sent_times(&s).iter().all(|t| t == "2026-12-23T20:00:00"));
+            assert_eq!(svc.with_spool(|p| p.entries().count()), 0, "settled, nothing is kept");
+            assert_eq!(json_files(&dir.path().join("confirmed")), 0);
+        }
+    }
+}
+
+/// `requeue` sends a receipt that is still open on the register; the cashier
+/// pays it the next day after a restart.
+#[test]
+fn blocked_receipt_confirmed_in_background_is_one_sale() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Script::default();
+    s.replies.lock().unwrap().extend([err_reply(4), ok_reply(POK)]);
+    let svc = service_on_disk(&s, dir.path());
+    svc.record(&sale_at("500", "100", "2026-12-25T20:00:00"));
+    svc.with_spool(|p| p.requeue_rejected(&["500".into()]).unwrap());
+    assert_eq!(svc.retry_pending().unwrap(), (1, 0, 0));
+    drop(svc);
+    let svc = service_on_disk(&s, dir.path());
+    assert!(matches!(svc.record(&sale_at("500", "100", "2026-12-26T08:00:00")), Outcome::Confirmed { .. }));
+    assert_eq!(sent_times(&s).len(), 2, "the rejected send and the requeued one");
+}
+
+/// EET may have the unanswered message, so the repeat must be identical even
+/// when the settings have changed since.
+#[test]
+fn unanswered_sale_is_repeated_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Script::default();
+    s.replies.lock().unwrap().extend([PostResult::NoAnswer("timeout".into()), ok_reply(POK)]);
+    let with_unit = |unit| {
+        let identity = RegisterIdentity {
+            eic_popl: "CZ00000019".into(),
+            id_jednotky: unit,
+            id_pokl: "QMP2000".into(),
+            eic_poverujiciho: None,
+            povereni_vice_popl: false,
+        };
+        EetService::new(identity, test_cert(), Box::new(s.clone()), Spool::open(dir.path()).unwrap()).unwrap()
+    };
+    with_unit(11).record(&sale_at("1", "10", "2026-12-25T10:00:00"));
+    with_unit(12).record(&sale_at("1", "10", "2026-12-25T10:03:00"));
+    assert!(s.sent.lock().unwrap()[1].contains("id_jednotky=\"11\""));
+}
+
+/// The disk was away and comes back with a sale that was meanwhile paid again
+/// and confirmed under a new time.
+#[test]
+fn sale_settled_while_the_disk_was_away_is_not_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spool, away) = (dir.path().join("spool"), dir.path().join("away"));
+    let s = Script::default();
+    s.replies.lock().unwrap().extend([err_reply(4), ok_reply(POK), ok_reply(POK)]);
+    let svc = service_on_disk(&s, &spool);
+    svc.record(&sale_at("7", "121", "2026-12-23T10:00:00"));
+    svc.with_spool(|p| p.requeue_rejected(&["7".into()]).unwrap());
+    drop(svc);
+    std::fs::rename(&spool, &away).unwrap();
+    std::fs::write(&spool, b"x").unwrap();
+
+    let svc = service_on_disk(&s, &spool);
+    assert!(matches!(svc.record(&sale_at("7", "121", "2026-12-23T10:05:00")), Outcome::Confirmed { .. }));
+    std::fs::remove_file(&spool).unwrap();
+    std::fs::rename(&away, &spool).unwrap();
+    assert_eq!(svc.retry_pending().unwrap(), (0, 0, 0));
+    assert_eq!(json_files(&spool), 0);
+}

@@ -10,6 +10,8 @@
 //! - Each sale is one small JSON file written atomically (temp file, fsync,
 //!   rename, fsync of the directory), so a power cut leaves either the old
 //!   state or the new one, never a half-written file.
+//! - A sale that EET confirmed but whose answer the register did not take moves
+//!   to `confirmed/` until the receipt is paid again (or for 7 days).
 //! - Sales rejected by the server (need a fix, e.g. certificate) move to
 //!   `rejected/` and are not resent until `requeue`.
 //!
@@ -24,6 +26,8 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
+
 use crate::error::Result;
 use crate::model::{SaleData, format_datetime};
 
@@ -34,14 +38,31 @@ pub enum State {
     Pending,
     /// Rejected by the server; waits for `requeue` after the cause is fixed.
     Rejected,
+    /// EET has it, but the register never took the answer, so its receipt is
+    /// still open and will be paid again. Kept so that the register then gets
+    /// the POK instead of making a second sale.
+    Confirmed,
 }
+
+impl State {
+    /// Folder inside the spool. 0.5.0 knows only the first two.
+    fn folder(self) -> &'static str {
+        match self {
+            State::Pending => "",
+            State::Rejected => "rejected",
+            State::Confirmed => "confirmed",
+        }
+    }
+}
+
+const STATES: [State; 3] = [State::Pending, State::Rejected, State::Confirmed];
 
 /// What the register was last told about the receipt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Receipt {
-    /// Not told yet, or told to block it (997): the account is still open and
-    /// the cashier pays it again. The register will repeat this sale.
+    /// The register has not taken an answer yet, or was told to block the
+    /// receipt (997): the account is still open and the cashier pays it again.
     Open,
     /// Allowed to finish without a POK: the receipt is printed, only openeet
     /// can still deliver the sale. Also assumed for files from older versions.
@@ -59,6 +80,16 @@ pub struct Entry {
     pub receipt: Receipt,
     pub last_error_code: Option<i32>,
     pub last_error: Option<String>,
+    /// Only with [`State::Confirmed`].
+    #[serde(default)]
+    pub pok: Option<Pok>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pok {
+    pub code: String,
+    /// From the Playground, not valid.
+    pub test: bool,
 }
 
 /// Sales without a POK, kept in memory and, whenever possible, on disk.
@@ -135,6 +166,9 @@ pub fn sale_key(d: &SaleData) -> String {
 /// sale. Longer would be risky if the register's receipt counter is reset.
 const REPEAT_WINDOW: chrono::Duration = chrono::Duration::hours(6);
 
+/// How long an open receipt that EET has confirmed is expected to be paid again.
+const KEEP_CONFIRMED: chrono::Duration = chrono::Duration::days(7);
+
 /// Is `new` the register reporting the sale `old` again?
 ///
 /// The sale time is not part of the answer, because it is taken when the
@@ -191,7 +225,10 @@ impl Spool {
     /// Brings the disk up to date after a failure: opens a spool that could not
     /// be opened before and writes what is so far only in memory. Does nothing
     /// when all is well; otherwise worth calling again and again.
-    pub fn sync(&mut self) {
+    ///
+    /// `known` tells whether a sale found on the disk is already settled under
+    /// another time; such a file is deleted.
+    pub fn sync(&mut self, known: impl Fn(&Entry) -> bool) {
         if let Storage::Failed { dir, why } = &mut self.storage {
             let disk = match Self::open(dir) {
                 Ok(d) => d,
@@ -203,11 +240,24 @@ impl Spool {
             log::info!("spool directory {} works again", dir.display());
             self.storage = disk.storage;
             self.corrupt = disk.corrupt;
-            self.dirty = self.entries.keys().cloned().collect();
+            // `dirty` also holds sales settled while the disk was away.
+            self.dirty.extend(self.entries.keys().cloned());
             for (k, e) in disk.entries {
-                self.entries.entry(k).or_insert(e);
+                if self.dirty.contains(&k) {
+                    continue;
+                }
+                if known(&e) || self.entries.values().any(|m| is_repeat(&e.data, e.receipt, &m.data)) {
+                    self.dirty.insert(k);
+                } else {
+                    self.entries.insert(k, e);
+                }
             }
         }
+        self.flush();
+    }
+
+    /// Writes what failed to be written before.
+    fn flush(&mut self) {
         let Storage::Disk { dir, error, .. } = &mut self.storage else { return };
         if self.dirty.is_empty() && error.is_none() {
             return;
@@ -225,8 +275,8 @@ impl Spool {
     fn load(&mut self, dir: &Path, move_corrupt: bool) {
         let s = self;
         let mut unreadable = 0;
-        for (sub, state) in [("", State::Pending), ("rejected", State::Rejected)] {
-            let d = dir.join(sub);
+        for state in STATES {
+            let d = dir.join(state.folder());
             let Ok(rd) = fs::read_dir(&d) else { continue };
             for f in rd.flatten() {
                 let p = f.path();
@@ -255,8 +305,10 @@ impl Spool {
                         log::error!("cannot read {}: {e}", p.display());
                         if !move_corrupt {
                             unreadable += 1;
-                        } else if let Some(name) = p.file_name() {
-                            let _ = fs::rename(&p, dir.join("corrupt").join(name));
+                        } else if let Some(name) = p.file_name()
+                            && fs::rename(&p, dir.join("corrupt").join(name)).is_err()
+                        {
+                            unreadable += 1;
                         }
                     }
                 }
@@ -286,7 +338,9 @@ impl Spool {
     }
 
     fn prepare(dir: &Path) -> std::result::Result<File, OpenError> {
-        fs::create_dir_all(dir.join("rejected"))?;
+        for state in STATES {
+            fs::create_dir_all(dir.join(state.folder()))?;
+        }
         fs::create_dir_all(dir.join("corrupt"))?;
         let lock = File::options().create(true).truncate(false).write(true).open(dir.join(".lock"))?;
         lock.try_lock().map_err(|e| match e {
@@ -295,8 +349,8 @@ impl Spool {
         })?;
         probe(dir)?;
         // Leftovers from a power cut during a write.
-        for sub in ["", "rejected"] {
-            if let Ok(rd) = fs::read_dir(dir.join(sub)) {
+        for state in STATES {
+            if let Ok(rd) = fs::read_dir(dir.join(state.folder())) {
                 for f in rd.flatten() {
                     if f.path().extension().and_then(|e| e.to_str()) == Some("tmp") {
                         let _ = fs::remove_file(f.path());
@@ -346,6 +400,34 @@ impl Spool {
         self.store(key)
     }
 
+    /// Changes a sale in memory only. For the moment between EET's answer and
+    /// the register taking it: a [`Spool::put`] or [`Spool::remove`] follows, and
+    /// after a power cut the file still says that the sale must be sent, which
+    /// EET recognises as the same sale.
+    pub fn put_in_memory(&mut self, entry: Entry) {
+        self.entries.insert(sale_key(&entry.data), entry);
+    }
+
+    /// Are there changes that could not be written to the disk?
+    pub fn has_unsaved(&self) -> bool {
+        !self.dirty.is_empty()
+    }
+
+    /// Drops confirmed sales whose receipt was never paid again.
+    pub fn forget_old_confirmed(&mut self, now: DateTime<Utc>) {
+        let old: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.state == State::Confirmed && now - e.data.dat_trzby.to_utc() > KEEP_CONFIRMED)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in old {
+            if let Err(e) = self.remove(&key) {
+                log::error!("cannot delete old confirmed sale: {e}");
+            }
+        }
+    }
+
     /// Forgets a sale (it was confirmed).
     pub fn remove(&mut self, key: &str) -> Result<()> {
         match self.entries.remove(key) {
@@ -365,7 +447,7 @@ impl Spool {
         match written {
             Ok(()) => {
                 self.dirty.remove(&key);
-                self.sync(); // the disk works, so catch up with earlier failures
+                self.flush(); // the disk works, so catch up with earlier failures
                 Ok(())
             }
             Err(e) => {
@@ -414,25 +496,28 @@ impl Spool {
 /// Checks that files can really be written (read-only mounts fail here).
 fn probe(dir: &Path) -> std::io::Result<()> {
     let probe = dir.join(".probe");
-    File::create(&probe)?;
-    fs::remove_file(&probe)
+    // With content, because an empty file can be created even on a full disk.
+    let written = File::create(&probe).and_then(|mut f| {
+        f.write_all(&[0; 1024])?;
+        f.sync_all()
+    });
+    let _ = fs::remove_file(&probe);
+    written
 }
 
 /// Writes one sale's file, or deletes it when there is no entry.
 fn write_state(dir: &Path, key: &str, entry: Option<&Entry>) -> std::io::Result<()> {
     let name = format!("{key}.json");
-    let rejected = dir.join("rejected");
-    let Some(entry) = entry else {
-        remove_synced(dir, &name)?;
-        return remove_synced(&rejected, &name);
-    };
-    let (target, other) = match entry.state {
-        State::Pending => (dir, rejected.as_path()),
-        State::Rejected => (rejected.as_path(), dir),
-    };
-    let bytes = serde_json::to_vec_pretty(entry).map_err(std::io::Error::other)?;
-    write_atomic(target, &name, &bytes)?;
-    remove_synced(other, &name)
+    if let Some(e) = entry {
+        let bytes = serde_json::to_vec_pretty(e).map_err(std::io::Error::other)?;
+        write_atomic(&dir.join(e.state.folder()), &name, &bytes)?;
+    }
+    for state in STATES {
+        if entry.is_none_or(|e| e.state != state) {
+            remove_synced(&dir.join(state.folder()), &name)?;
+        }
+    }
+    Ok(())
 }
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
@@ -479,7 +564,7 @@ mod tests {
     }
 
     fn entry(n: &str, state: State) -> Entry {
-        Entry { data: data(n), state, attempts: 1, receipt: Receipt::Issued, last_error_code: None, last_error: None }
+        Entry { data: data(n), state, attempts: 1, receipt: Receipt::Issued, last_error_code: None, last_error: None, pok: None }
     }
 
     #[test]
@@ -520,11 +605,11 @@ mod tests {
         let mut s = Spool::open_or_memory(&spool).unwrap();
         assert!(s.put(entry("1", State::Pending)).is_err());
         assert_eq!(s.count(State::Pending), 1);
-        s.sync();
+        s.sync(|_| false);
         assert!(s.storage_problem().is_some());
 
         fs::remove_file(&spool).unwrap(); // repaired
-        s.sync();
+        s.sync(|_| false);
         assert!(s.storage_problem().is_none());
         assert_eq!(Spool::peek(&spool).count(State::Pending), 1);
     }
@@ -542,7 +627,7 @@ mod tests {
         assert!(s.storage_problem().is_some());
         fs::remove_dir(&file).unwrap();
         fs::write(&file, b"{}").unwrap();
-        s.sync();
+        s.sync(|_| false);
         assert!(!file.exists());
         assert!(s.storage_problem().is_none());
     }

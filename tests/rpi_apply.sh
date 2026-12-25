@@ -87,11 +87,26 @@ if rpi apply > /dev/null 2>&1; then fail "a wrong password must be refused"; fi
 [ "$before" = "$(cat "$T/etc/openeet/"* | sha256sum)" ] || fail "a refused apply must not touch the copy"
 echo aaaa1111 > "$T/data/openeet/heslo"
 
+# Settings openeet can read but the copy cannot be made from.
+settings playground novy.p12
+sed -i 's/^certificate/"certificate"/' "$T/data/openeet/openeet.toml"
+rm "$T/data/openeet/certifikat.p12"
+if rpi apply > /dev/null 2>&1; then fail "a copy that cannot work must be refused"; fi
+[ "$before" = "$(cat "$T/etc/openeet/"* | sha256sum)" ] || fail "the working copy must survive"
+
 # With the protection on, the real system gets the copy as well.
 echo "overlayroot=tmpfs:recurse=0 root=/dev/sda" > "$T/cmdline"
 settings production novy.p12
 rpi apply > /dev/null
 diff -r "$T/etc/openeet" "$T/lower/openeet" || fail "the real system must have the same copy"
+
+# Sales stored beside the copy are taken over once /data works.
+mkdir -p "$T/etc/openeet/spool/rejected"
+echo 1 > "$T/etc/openeet/spool/a.json"; echo 2 > "$T/etc/openeet/spool/rejected/b.json"
+start > /dev/null 2>&1
+[ "$(cat "$T/data/openeet/spool/a.json" "$T/data/openeet/spool/rejected/b.json")" = "$(printf '1\n2')" ] \
+  || fail "the start must take over sales from the fallback spool"
+[ ! -e "$T/etc/openeet/spool/a.json" ] || fail "a taken over sale must not stay behind"
 
 # The data partition is gone: the service starts with production.
 mv "$T/data/openeet" "$T/gone"

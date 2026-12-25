@@ -29,8 +29,9 @@ pub trait RegisterLink {
     fn next(&mut self) -> Result<Option<Event>>;
 
     /// Sends the EET result for `sale` back to the register, with a warning
-    /// for the cashier that must not block the sale.
-    fn report(&mut self, sale: &RegisterSale, outcome: &Outcome, warning: Option<&CashierWarning>) -> Result<()>;
+    /// for the cashier that must not block the sale. Returns whether the
+    /// register took the whole answer; if not, it reports the sale again.
+    fn report(&mut self, sale: &RegisterSale, outcome: &Outcome, warning: Option<&CashierWarning>) -> Result<bool>;
 
     /// Answers [`Event::Echo`].
     fn report_check(&mut self, check: &Result<Check>) -> Result<()>;
@@ -119,8 +120,8 @@ impl<R: BufRead, W: Write> RegisterLink for LineLink<R, W> {
         }
     }
 
-    fn report(&mut self, sale: &RegisterSale, outcome: &Outcome, _: Option<&CashierWarning>) -> Result<()> {
-        self.write_line(&format_outcome(sale, outcome))
+    fn report(&mut self, sale: &RegisterSale, outcome: &Outcome, _: Option<&CashierWarning>) -> Result<bool> {
+        self.write_line(&format_outcome(sale, outcome)).map(|()| true)
     }
 
     /// The line protocol has no echo request, so there is nothing to answer.
