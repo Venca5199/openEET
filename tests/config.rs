@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use openeet::client::{PLAYGROUND_URL, PRODUCTION_URL};
-use openeet::config::Config;
+use openeet::config::{Config, LinkKind};
 
 const BASE: &str = r#"
 eic_popl = "CZ00000019"
@@ -36,7 +36,7 @@ fn without(key: &str) -> String {
 fn shipped_example_config_loads() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("openeet.example.toml");
     let c = Config::load(&path).unwrap();
-    assert_eq!(c.url().unwrap(), PLAYGROUND_URL);
+    assert_eq!(c.environment.url(), PLAYGROUND_URL);
     assert!(c.certificate.exists(), "example points at the Playground test cert: {}", c.certificate.display());
     assert!(c.timeout_ms >= 2000);
 }
@@ -47,7 +47,7 @@ fn defaults_for_optional_lines() {
     assert_eq!(c.timeout_ms, 2000);
     assert_eq!(c.retry_interval_s, 60);
     assert_eq!(c.offline_warning_minutes, 60);
-    assert_eq!(c.register_link, "line");
+    assert_eq!(c.register_link, LinkKind::Line);
     assert_eq!(c.register_device, "/dev/ttyACM0");
     assert_eq!(c.register_baud, 38400);
     assert_eq!(c.eic_poverujiciho, None);
@@ -59,13 +59,13 @@ fn defaults_for_optional_lines() {
 fn environment_line_is_required_and_checked() {
     let e = load(&without("environment")).unwrap_err();
     assert!(e.contains("environment"), "{e}");
-    assert_eq!(load(&with("environment", r#"environment = "production""#)).unwrap().url().unwrap(), PRODUCTION_URL);
+    assert_eq!(load(&with("environment", r#"environment = "production""#)).unwrap().environment.url(), PRODUCTION_URL);
     for bad in ["prod", "Production", "http://trzbyeet.gov.cz/eet", ""] {
         let e = load(&with("environment", &format!("environment = \"{bad}\""))).unwrap_err();
         assert!(e.contains("environment must be"), "{bad}: {e}");
     }
     let own = "https://example.test/eet/services/EETServiceSOAP/v4";
-    assert_eq!(load(&with("environment", &format!("environment = \"{own}\""))).unwrap().url().unwrap(), own);
+    assert_eq!(load(&with("environment", &format!("environment = \"{own}\""))).unwrap().environment.url(), own);
 }
 
 /// A typo in a key name is an error, not a silently ignored line.

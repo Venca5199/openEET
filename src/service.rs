@@ -32,8 +32,6 @@ pub enum Outcome {
     Queued { reason: String },
     /// Rejected by the server; needs attention (certificate, data, config).
     Rejected { code: i32, text: String },
-    /// Verification mode only: the server found the message valid (code 0).
-    Verified { warnings: Vec<Warning> },
     /// The register sent data that cannot be put into an EET message.
     Invalid { text: String },
 }
@@ -61,6 +59,17 @@ pub struct EetService {
     cert: CashierCert,
     transport: Box<dyn Transport>,
     ledger: Mutex<Ledger>,
+}
+
+/// Result of a message in verification mode. It is never stored or resent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Check {
+    /// The server found the message valid.
+    Valid { warnings: Vec<Warning> },
+    Rejected { code: i32, text: String },
+    NoAnswer { reason: String },
+    /// The test sale itself cannot be put into an EET message.
+    Invalid { text: String },
 }
 
 /// Everything openeet knows about sales. One lock covers it, so a sale is
@@ -284,23 +293,24 @@ impl EetService {
 
     /// Sends a sale in verification mode (`overeni=true`). Nothing is stored
     /// here or at the tax administration; use it to check setup and certificate.
-    pub fn verify(&self, sale: &RegisterSale) -> Result<Outcome> {
+    pub fn verify(&self, sale: &RegisterSale) -> Result<Check> {
         let data = match SaleData::new(&self.identity, sale) {
             Ok(d) => d,
-            Err(e) => return Ok(Outcome::Invalid { text: e.to_string() }),
+            Err(e) => return Ok(Check::Invalid { text: e.to_string() }),
         };
         let header = new_header(true, true);
         log::info!("{}", describe_send("check", 1, &header, &data));
         let req = build_signed_request(&self.cert, &header, &data)?;
         Ok(match self.transport.post(&req.xml) {
-            PostResult::NoAnswer(why) => Outcome::Queued { reason: why },
+            PostResult::NoAnswer(reason) => Check::NoAnswer { reason },
             PostResult::Body(b) => match parse_reply(&b)? {
-                Reply::Error { code: 0, warnings, .. } => Outcome::Verified { warnings },
-                Reply::Error { code, text, .. } => Outcome::Rejected { code, text },
-                Reply::Fault { text, server: true } => Outcome::Queued { reason: text },
-                Reply::Fault { text, server: false } => Outcome::Rejected { code: SOAP_FAULT, text },
-                Reply::Confirmed { pok, test, warnings, .. } => {
-                    Outcome::Confirmed { pok, test, warnings }
+                Reply::Error { code: 0, warnings, .. } => Check::Valid { warnings },
+                Reply::Error { code, text, .. } => Check::Rejected { code, text },
+                Reply::Fault { text, server: true } => Check::NoAnswer { reason: text },
+                Reply::Fault { text, server: false } => Check::Rejected { code: SOAP_FAULT, text },
+                Reply::Confirmed { pok, warnings, .. } => {
+                    log::warn!("EET recorded a message sent in verification mode, POK {pok}");
+                    Check::Valid { warnings }
                 }
             },
         })

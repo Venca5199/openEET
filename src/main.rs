@@ -7,13 +7,14 @@ use clap::{Parser, Subcommand};
 
 use openeet::cert::CashierCert;
 use openeet::client::HttpTransport;
-use openeet::config::Config;
+use openeet::config::{Config, LinkKind};
 use openeet::message::{build_signed_request, new_header};
 use openeet::model::{Amount, RegisterSale, SaleData, format_datetime};
 use openeet::spool::{OpenError, Receipt, Spool, State, in_ram};
 use openeet::quorion::{self, QuorionLink};
+use openeet::response::Warning;
 use openeet::register::{LineLink, RegisterLink, format_outcome};
-use openeet::service::{EetService, Outcome};
+use openeet::service::{Check, EetService, Outcome};
 use openeet::Result;
 
 #[derive(Parser)]
@@ -101,7 +102,7 @@ fn build(cfg: &Config, spool: Spool) -> Result<EetService> {
         && d < 30 {
             log::warn!("cashier certificate expires in {d} days ({})", cert.not_after());
         }
-    let transport = HttpTransport::new(&cfg.url()?, cfg.timeout());
+    let transport = HttpTransport::new(cfg.environment.url(), cfg.timeout());
     EetService::new(cfg.identity(), cert, Box::new(transport), spool)
 }
 
@@ -119,19 +120,29 @@ fn print_outcome(o: &Outcome) {
     match o {
         Outcome::Confirmed { pok, test, warnings } => {
             println!("CONFIRMED  POK {pok}{}", if *test { "  (Playground, not valid)" } else { "" });
-            for w in warnings {
-                println!("  warning {}: {}", w.code, w.text);
-            }
-        }
-        Outcome::Verified { warnings } => {
-            println!("VERIFIED  message is valid (verification mode, nothing recorded)");
-            for w in warnings {
-                println!("  warning {}: {}", w.code, w.text);
-            }
+            print_warnings(warnings);
         }
         Outcome::Queued { reason } => println!("QUEUED  {reason}"),
         Outcome::Rejected { code, text } => println!("REJECTED  {code}: {text}"),
         Outcome::Invalid { text } => println!("INVALID  {text}"),
+    }
+}
+
+fn print_check(c: &Check) {
+    match c {
+        Check::Valid { warnings } => {
+            println!("VERIFIED  message is valid (verification mode, nothing recorded)");
+            print_warnings(warnings);
+        }
+        Check::NoAnswer { reason } => println!("NO ANSWER  {reason}"),
+        Check::Rejected { code, text } => println!("REJECTED  {code}: {text}"),
+        Check::Invalid { text } => println!("INVALID  {text}"),
+    }
+}
+
+fn print_warnings(warnings: &[Warning]) {
+    for w in warnings {
+        println!("  warning {}: {}", w.code, w.text);
     }
 }
 
@@ -150,7 +161,7 @@ fn real_main() -> Result<()> {
                 cfg.eic_popl,
                 cfg.id_jednotky,
                 cfg.id_pokl,
-                cfg.url()?
+                cfg.environment.url()
             );
             let bg = Arc::clone(&svc);
             let every = Duration::from_secs(cfg.retry_interval_s.max(5));
@@ -167,7 +178,7 @@ fn real_main() -> Result<()> {
                     std::thread::sleep(every);
                 }
             });
-            if cfg.register_link.as_str() != "quorion" {
+            if cfg.register_link == LinkKind::Line {
                 let mut link = LineLink::new(BufReader::new(io::stdin()), io::stdout());
                 return serve(&mut link, &svc);
             }
@@ -233,7 +244,7 @@ fn real_main() -> Result<()> {
         Cmd::Check { amount } => {
             let svc = build(&cfg, Spool::in_memory())?;
             let n = format!("CHECK{}", chrono::Utc::now().timestamp());
-            print_outcome(&svc.verify(&now_sale(&n, &amount, None)?)?);
+            print_check(&svc.verify(&now_sale(&n, &amount, None)?)?);
             Ok(())
         }
         Cmd::Retry => {
@@ -266,7 +277,7 @@ fn real_main() -> Result<()> {
                 cert.eic().unwrap_or_default(),
                 cert.not_after()
             );
-            println!("endpoint:    {}", cfg.url()?);
+            println!("endpoint:    {}", cfg.environment.url());
             let (s, state) = match Spool::open(&cfg.spool_dir) {
                 Ok(s) => (s, "writable".to_string()),
                 Err(OpenError::Busy) => {

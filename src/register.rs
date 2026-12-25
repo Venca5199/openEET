@@ -1,14 +1,11 @@
 //! Connection to the cash register (two-way).
 //!
-//! The real Quorion QMP 2000 RS232 protocol is not known yet. Everything
-//! register-specific goes behind [`RegisterLink`]: the link delivers sales
-//! and receives the EET outcome for each one, so the register can show
-//! acceptance, "queued" or an error to the cashier.
+//! Everything specific to one kind of register goes behind [`RegisterLink`]:
+//! the link delivers sales and passes the EET outcome back, so the register
+//! can show it to the cashier. The Quorion QMP 2000 is in [`crate::quorion`].
 //!
-//! [`LineLink`] is a simple text protocol over any byte stream (stdin/stdout,
-//! a TCP socket, or later a serial port). It is useful for testing now and
-//! can serve as a fallback; the Quorion driver will be a second
-//! implementation of the same trait.
+//! [`LineLink`] is a simple text protocol over any byte stream, for tests and
+//! for registers that can send a line of text.
 
 use std::io::{BufRead, Write};
 
@@ -25,11 +22,6 @@ pub trait RegisterLink {
 
     /// Sends the EET result for `sale` back to the register.
     fn report(&mut self, sale: &RegisterSale, outcome: &Outcome) -> Result<()>;
-
-    /// Called when a line/frame from the register could not be understood.
-    fn report_garbage(&mut self, _why: &str) -> Result<()> {
-        Ok(())
-    }
 }
 
 /// Line protocol, one message per line, fields separated by `|`.
@@ -40,7 +32,7 @@ pub trait RegisterLink {
 ///
 /// Bridge → register:
 /// `OK|<porad_cis>|<POK>[|TEST]`, `QUEUED|<porad_cis>|<reason>`,
-/// `ERR|<porad_cis>|<code>|<text>`, `INVALID|<porad_cis>|<text>`, `CHECK|<porad_cis>`
+/// `ERR|<porad_cis>|<code>|<text>`, `INVALID|<porad_cis>|<text>`
 pub struct LineLink<R: BufRead, W: Write> {
     reader: R,
     writer: W,
@@ -91,7 +83,6 @@ pub fn format_outcome(sale: &RegisterSale, o: &Outcome) -> String {
         }
         Outcome::Queued { reason } => format!("QUEUED|{n}|{reason}"),
         Outcome::Rejected { code, text } => format!("ERR|{n}|{code}|{text}"),
-        Outcome::Verified { .. } => format!("CHECK|{n}"),
         Outcome::Invalid { text } => format!("INVALID|{n}|{text}"),
     }
 }

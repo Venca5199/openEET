@@ -122,7 +122,7 @@ fn check_without_server_queues_nothing() {
     let cfg = config(dir.path(), &dead_endpoint());
     let o = openeet(&cfg, &["check"]);
     assert!(o.status.success(), "{}", stderr(&o));
-    assert!(stdout(&o).starts_with("QUEUED"), "{}", stdout(&o));
+    assert!(stdout(&o).starts_with("NO ANSWER"), "{}", stdout(&o));
     assert_eq!(spool_files(dir.path()), 0);
 }
 

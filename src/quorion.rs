@@ -18,8 +18,6 @@
 //!   the register prints it where it used to print the FIK.
 //! - `006` BKP (44 chars), `010..018` error text lines, `000` box release,
 //!   `005` / `007` shown on the echo slip.
-//!
-//! Points marked HW-TEST are guesses that the first test on the real register settles.
 
 use std::io::{ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
@@ -29,7 +27,7 @@ use chrono::NaiveDateTime;
 use crate::error::{Error, Result};
 use crate::model::{Amount, RegisterSale};
 use crate::register::RegisterLink;
-use crate::service::Outcome;
+use crate::service::{Check, Outcome};
 
 const DLE: u8 = 0x10;
 const STX: u8 = 0x02;
@@ -43,8 +41,8 @@ const SEND_TRIES: usize = 3;
 /// A request whose lines stop arriving for this long is dropped.
 const LINE_GAP: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(10) };
 
-/// HW-TEST: BKP filler. EET 2.0 has no BKP; the register may need tag 006 to
-/// print the receipt. 40 hex digits in the BKP layout.
+/// BKP filler: 40 hex digits in the BKP layout. EET 2.0 has no BKP, but the
+/// register prints the line always, filled with zeros when 006 is missing.
 const BKP_FILLER: &str = "00000000-00000000-00000000-00000000-00000000";
 
 /// Status codes the register knows from the old box (manual: 991..999).
@@ -241,10 +239,9 @@ fn error_lines(text: &str) -> Vec<String> {
     text_lines(text, 10)
 }
 
-/// Warning code in tag 101. The register shows the 110..118 text on the display,
-/// completes the sale and marks the receipt (tested on the real register 2026-12-10).
-/// 101 code for openeet's own "offline too long" warning (EET's own warnings
-/// use their kod_varov 1..7).
+/// Tag 101 code for openeet's own warnings (EET's use their kod_varov 1..7).
+/// The register shows the 110..118 text on the display, completes the sale and
+/// marks the receipt (tested on the real register 2026-12-10).
 pub const WARNING_OFFLINE: i32 = 90;
 
 /// Reply lines for a sale outcome. `warning` is shown to the cashier without
@@ -275,7 +272,6 @@ pub fn reply_for(outcome: &Outcome, info: &BoxInfo, warning: Option<&str>) -> Ve
             r.push(format!("001={STATUS_SERVER_ERROR}"));
             r.extend(error_lines(&format!("Chybna data: {text}")));
         }
-        Outcome::Verified { .. } => r.push("001=0".into()),
     }
     // Non-blocking warnings (tag 101 + text in 110..118): EET's own warnings on
     // a confirmed sale, then openeet's offline warning.
@@ -313,7 +309,7 @@ pub fn reply_for(outcome: &Outcome, info: &BoxInfo, warning: Option<&str>) -> Ve
 /// Echo slip result from the verification-mode message (P-mode 6000 + TYPE).
 /// EET warnings (e.g. DIČ does not match the certificate) make the echo fail
 /// with the warning code and text, so a setup problem shows up at once.
-pub fn echo_for(res: Result<Outcome>) -> EchoReply {
+pub fn echo_for(res: Result<Check>) -> EchoReply {
     let warned = |warnings: &[crate::response::Warning]| match warnings.first() {
         None => EchoReply { status: 0, text: vec![] },
         Some(w) => EchoReply {
@@ -332,16 +328,16 @@ pub fn echo_for(res: Result<Outcome>) -> EchoReply {
         },
     };
     match res {
-        Ok(Outcome::Verified { warnings }) | Ok(Outcome::Confirmed { warnings, .. }) => warned(&warnings),
-        Ok(Outcome::Queued { reason }) => {
+        Ok(Check::Valid { warnings }) => warned(&warnings),
+        Ok(Check::NoAnswer { reason }) => {
             // Drop the URL, keep the cause (DNS, timeout, ...).
             let cause = reason.rsplit_once("/v4: ").map(|(_, c)| c).unwrap_or(&reason);
             EchoReply { status: 999, text: vec![format!("EET server nedostupny: {cause}")] }
         }
-        Ok(Outcome::Rejected { code, text }) => {
+        Ok(Check::Rejected { code, text }) => {
             EchoReply { status: STATUS_SERVER_ERROR, text: vec![format!("EET chyba {code}: {text}")] }
         }
-        Ok(Outcome::Invalid { text }) => EchoReply { status: STATUS_NO_SETTINGS, text: vec![text] },
+        Ok(Check::Invalid { text }) => EchoReply { status: STATUS_NO_SETTINGS, text: vec![text] },
         Err(e) => EchoReply { status: STATUS_SERVER_ERROR, text: vec![e.to_string()] },
     }
 }

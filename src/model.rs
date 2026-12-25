@@ -104,7 +104,7 @@ pub struct RegisterSale {
     pub cerp_zuct: Option<Amount>,
 }
 
-/// The Data part of an EET message, fully resolved and validated.
+/// The Data part of an EET message, fully resolved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaleData {
     pub eic_popl: String,
@@ -133,21 +133,10 @@ impl SaleData {
             urceno_cerp_zuct: sale.urceno_cerp_zuct,
             cerp_zuct: sale.cerp_zuct,
         };
-        data.validate()?;
+        // The identity was checked when the settings were loaded.
+        validate_ident(&data.id_pokl, 20, "id_pokl")?;
+        validate_ident(&data.porad_cis, 25, "porad_cis")?;
         Ok(data)
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        validate_eic(&self.eic_popl, "eic_popl")?;
-        if let Some(e) = &self.eic_poverujiciho {
-            validate_eic(e, "eic_poverujiciho")?;
-        }
-        if !(1..=999_999_999).contains(&self.id_jednotky) {
-            return Err(Error::Invalid("id_jednotky must be 1–999999999".into()));
-        }
-        validate_ident(&self.id_pokl, 20, "id_pokl")?;
-        validate_ident(&self.porad_cis, 25, "porad_cis")?;
-        Ok(())
     }
 }
 
