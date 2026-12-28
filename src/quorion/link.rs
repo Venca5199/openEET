@@ -357,6 +357,20 @@ mod tests {
         assert_eq!(acks, 9);
     }
 
+    /// After a boot without internet the RPi clock is wrong, so the register's
+    /// time counts; from the first sync on it is the RPi's.
+    #[test]
+    fn register_time_counts_until_the_rpi_clock_is_synchronised() {
+        let reg = Register::default();
+        reg.send(&["120=2026-12-15T10:00:00", "150=5.00", "155=1", "999=receipt"]);
+        reg.send(&["120=2026-12-15T10:05:00", "150=5.00", "155=2", "999=receipt"]);
+        let mut link = link_on(&reg);
+        link.clock = Some(|| None);
+        assert_eq!(next_sale(&mut link).dat_trzby.to_string(), "2026-12-15 10:00:00");
+        link.clock = Some(|| Some("2026-12-15T10:00:30".parse().unwrap()));
+        assert_eq!(next_sale(&mut link).dat_trzby.to_string(), "2026-12-15 10:00:30");
+    }
+
     /// USB unplug: after close_port the old port object is dropped (its
     /// device file released), reads fail cleanly, and a new port works.
     #[test]
